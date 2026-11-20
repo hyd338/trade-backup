@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Trade Engine — Crypto Trading Terminal</title>
+    <meta name="description" content="Trade Engine cryptocurrency trading terminal with live market data, spot buy/sell execution, multi-pair AI trading bot, order history analytics, investment controls, and reward hub." />
+    <meta property="og:title" content="Trade Engine — Crypto Trading Terminal" />
+    <meta property="og:description" content="Institutional-grade cryptocurrency trading terminal with live market streams, AI trading bot, and complete order execution analytics." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      (function () {
+        function isExtensionError(filename, stack, message) {
+          var src = String(filename || '') + ' ' + String(stack || '');
+          if (/(chrome-extension|moz-extension|safari-web-extension|safari-extension):\/\//i.test(src)) {
+            return true;
+          }
+          if (/Blocked a frame with origin/i.test(String(message || '')) && /inpage\.js/i.test(src)) {
+            return true;
+          }
+          return false;
+        }
+        window.addEventListener(
+          'error',
+          function (event) {
+            var err = event && event.error;
+            if (isExtensionError(event && event.filename, err && err.stack, (event && event.message) || (err && err.message))) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'unhandledrejection',
+          function (event) {
+            var reason = event && event.reason;
+            var stack = reason && reason.stack;
+            var msg = (reason && reason.message) || String(reason || '');
+            if (isExtensionError('', stack, msg)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Manrope:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#0B0E11] text-[#EAECEF] antialiased selection:bg-[#F0B90B]/30 selection:text-[#FCD535]">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

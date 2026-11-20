@@ -1,0 +1,8 @@
+{
+  "name": "Remix Trade Engine",
+  "description": "Cryptocurrency trading terminal with live market data, spot buy/sell execution, multi-pair AI trading bot, order history analytics, investment controls, KYC, and reward hub.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
