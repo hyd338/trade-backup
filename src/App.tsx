@@ -154,8 +154,8 @@ interface NavMenuItem {
 
 const PRIMARY_MENU_ITEMS: NavMenuItem[] = [
   { route: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { route: 'business_plan', label: 'Wealth Plan', icon: TrendingUp },
   { route: 'assets', label: 'Assets', icon: Wallet },
+  { route: 'business_plan', label: 'Wealth Plan', icon: TrendingUp },
   { route: 'genealogy', label: 'Genealogy', icon: Network },
   { route: 'genealogy_levels', label: 'Level Business', icon: Layers },
   { route: 'genealogy_ledger', label: 'Referral Ledger', icon: ListOrdered },
@@ -334,6 +334,10 @@ export default function App() {
   const [inspectedOrder, setInspectedOrder] = useState<OrderRecord | null>(null);
   const [roiCalculatorOpen, setRoiCalculatorOpen] = useState(false);
   const [leenaChatOpen, setLeenaChatOpen] = useState(false);
+  const [authSuccessPopup, setAuthSuccessPopup] = useState<{
+    mode: 'login' | 'register';
+    uid: string;
+  } | null>(null);
   const [adminSnapshot, setAdminSnapshotRaw] = useState<AdminBackOfficeSnapshot | null>(initialCachedAdmin);
   const setAdminSnapshot = useCallback((next: AdminBackOfficeSnapshot | null) => {
     setAdminSnapshotRaw(next);
@@ -578,6 +582,10 @@ export default function App() {
     const prefetchCoreRoutes = () => {
       loadBusinessPlanView().catch(() => undefined);
       loadAssetsView().catch(() => undefined);
+      loadAiBotView().catch(() => undefined);
+      loadTerminalView().catch(() => undefined);
+      loadBuySellView().catch(() => undefined);
+      loadOrderHistoryView().catch(() => undefined);
       loadMyEarningsView().catch(() => undefined);
       loadGenealogyView().catch(() => undefined);
       loadInfrastructureViews().catch(() => undefined);
@@ -728,6 +736,10 @@ export default function App() {
     if (isNewRegistration) {
       setNewUidBanner(user.tradeEngineUid);
     }
+    setAuthSuccessPopup({
+      mode: isNewRegistration ? 'register' : 'login',
+      uid: user.tradeEngineUid,
+    });
   };
 
   const handleLogout = async () => {
@@ -744,7 +756,16 @@ export default function App() {
     setRoute('dashboard');
     setMobileMenuOpen(false);
     setNewUidBanner(null);
+    setAuthSuccessPopup(null);
   };
+
+  useEffect(() => {
+    if (!authSuccessPopup) return;
+    const timer = setTimeout(() => {
+      setAuthSuccessPopup(null);
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [authSuccessPopup]);
 
   const handlePlaceOrder = async (payload: {
     symbol: string;
@@ -1009,11 +1030,45 @@ export default function App() {
   };
 
   const handleClaimRankReward = async (rankId: string) => {
-    const res = await apiFetch<{ state: TradingState }>('/api/business-plan/rank/claim', {
+    const res = await apiFetch<{
+      state: TradingState;
+      netInstantUsdt?: number;
+      txHash?: string;
+      fromHotWallet?: string;
+      explorerUrl?: string;
+    }>('/api/business-plan/rank/claim', {
       method: 'POST',
       body: JSON.stringify({ rankId }),
     });
     setTradingState(res.state);
+    return {
+      netInstantUsdt: res.netInstantUsdt,
+      txHash: res.txHash,
+      fromHotWallet: res.fromHotWallet,
+      explorerUrl: res.explorerUrl,
+    };
+  };
+
+  const handleClaimRankBonus = async (rankId: string, bonusType: 'WEEKLY' | 'DAILY') => {
+    const res = await apiFetch<{
+      state: TradingState;
+      netBonusUsdt?: number;
+      txHash?: string;
+      fromHotWallet?: string;
+      explorerUrl?: string;
+      cycleIndex?: number;
+    }>('/api/business-plan/rank/claim-bonus', {
+      method: 'POST',
+      body: JSON.stringify({ rankId, bonusType }),
+    });
+    setTradingState(res.state);
+    return {
+      netBonusUsdt: res.netBonusUsdt,
+      txHash: res.txHash,
+      fromHotWallet: res.fromHotWallet,
+      explorerUrl: res.explorerUrl,
+      cycleIndex: res.cycleIndex,
+    };
   };
 
   const handleUpdateBusinessPlanAdmin = async (payload: {
@@ -1126,7 +1181,9 @@ export default function App() {
     tradingState.user.role === 'SUPER_ADMIN' || tradingState.user.tradeEngineUid === 'TE-ADMIN-0001';
 
   const defaultHomeRoute: AppRoute = isSuperAdminUser ? 'admin_backoffice' : 'dashboard';
-  const isEngineRouteActive = ENGINE_SUB_ITEMS.some((item) => item.route === route);
+  const isEngineRouteActive = ENGINE_SUB_ITEMS.some(
+    (item) => item.route === route && item.route !== 'assets'
+  );
   const isEarningsRouteActive =
     route === 'my_earnings' ||
     route === 'my_earnings_direct' ||
@@ -1167,6 +1224,8 @@ export default function App() {
     }
     setRoute(targetRoute);
     setMobileMenuOpen(false);
+    setDrawerEngineOpen(false);
+    setDrawerEarningsOpen(false);
     setDesktopEarningsOpen(false);
     setDesktopEngineOpen(false);
     setDesktopMoreOpen(false);
@@ -1183,6 +1242,8 @@ export default function App() {
     setRoute('admin_backoffice');
     setAdminTab(nextTab);
     setMobileMenuOpen(false);
+    setDrawerEngineOpen(false);
+    setDrawerEarningsOpen(false);
     setDesktopEarningsOpen(false);
     setDesktopEngineOpen(false);
     setDesktopMoreOpen(false);
@@ -1230,22 +1291,22 @@ export default function App() {
     <NavigationContext.Provider value={{ canGoBack, goBack: handleGoBack }}>
     <div className="min-h-screen bg-[#0B0E11] text-[#EAECEF] flex flex-col overflow-x-hidden">
       {/* Top Bar */}
-      <header className="sticky top-0 z-40 h-14 bg-[#181A20] border-b border-[#2B3139] px-3 sm:px-5 flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-40 h-14 bg-[#181A20] border-b border-[#2B3139] px-2 sm:px-5 flex items-center justify-between gap-1.5 sm:gap-4">
         {/* Left Zone: 3-line menu + Trade Engine Logo */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2.5 min-w-0 shrink">
           <button
             type="button"
             onClick={() => setMobileMenuOpen(true)}
-            className="min-h-[44px] min-w-[44px] -ml-1.5 flex items-center justify-center rounded-lg text-[#EAECEF] hover:bg-[#2B3139] transition-colors cursor-pointer"
+            className="min-h-[38px] min-w-[36px] sm:min-h-[44px] sm:min-w-[44px] -ml-1 sm:-ml-1.5 flex items-center justify-center rounded-lg text-[#EAECEF] hover:bg-[#2B3139] transition-colors cursor-pointer shrink-0"
             aria-label="Open navigation menu"
           >
-            <Menu className="w-6 h-6" />
+            <Menu className="w-5 h-5 sm:w-6 sm:h-6" />
           </button>
 
           <button
             type="button"
             onClick={() => navigateTo(defaultHomeRoute)}
-            className="focus:outline-none"
+            className="focus:outline-none min-w-0 shrink"
           >
             <TradeEngineLogo size="sm" />
           </button>
@@ -1281,24 +1342,23 @@ export default function App() {
             </>
           )}
 
-          {(() => {
-            const dashboardItem = PRIMARY_MENU_ITEMS[0];
-            const active = route === dashboardItem.route;
+          {PRIMARY_MENU_ITEMS.slice(0, 3).map((item) => {
+            const active = route === item.route;
             return (
               <button
-                key={dashboardItem.route}
+                key={item.route}
                 type="button"
-                onClick={() => navigateTo(dashboardItem.route)}
+                onClick={() => navigateTo(item.route)}
                 className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'border-[#F0B90B] text-[#F0B90B]'
                     : 'border-transparent text-[#848E9C] hover:text-[#EAECEF]'
                 }`}
               >
-                {dashboardItem.label}
+                {item.label}
               </button>
             );
-          })()}
+          })}
 
           <div className="relative">
             <button
@@ -1345,7 +1405,7 @@ export default function App() {
             )}
           </div>
 
-          {PRIMARY_MENU_ITEMS.slice(1).map((item) => {
+          {PRIMARY_MENU_ITEMS.slice(3).map((item) => {
             const active = route === item.route;
             return (
               <button
@@ -1423,17 +1483,6 @@ export default function App() {
                   <Calculator className="w-4 h-4 text-[#F0B90B] shrink-0" />
                   <span>5. ROI on ROI calculator</span>
                 </button>
-                <div className="my-1 border-t border-[#2B3139]" />
-                <button
-                  type="button"
-                  onClick={() => navigateTo('my_earnings')}
-                  className={`w-full px-4 py-2 text-left text-xs flex items-center gap-2.5 hover:bg-[#2B3139] transition-colors cursor-pointer ${
-                    route === 'my_earnings' ? 'text-[#0ECB81] font-semibold' : 'text-[#848E9C]'
-                  }`}
-                >
-                  <Coins className="w-4 h-4 text-[#0ECB81] shrink-0" />
-                  <span>View All 4 Sections</span>
-                </button>
               </div>
             )}
           </div>
@@ -1484,26 +1533,27 @@ export default function App() {
           </div>
         </nav>
 
-        {/* Right Zone: Leena Chat + Account UID + Sign Out */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Right Zone: Ask Lucia + Account UID + Sign Out */}
+        <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           <button
             type="button"
             onClick={() => setLeenaChatOpen(true)}
-            title="Chat with Leena — Trade Engine AI Support"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0ECB81]/10 border border-[#0ECB81]/40 text-xs font-semibold text-[#0ECB81] hover:bg-[#0ECB81]/20 transition-colors cursor-pointer whitespace-nowrap"
+            aria-label="Ask Lucia"
+            title="Ask Lucia — Trade Engine AI Support"
+            className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3.5 py-1 sm:py-1.5 rounded-full bg-[#0ECB81] hover:bg-[#0ECB81]/90 text-[#0B0E11] text-[10px] sm:text-xs font-bold shadow-md shadow-[#0ECB81]/20 transition-transform active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
           >
-            <MessageSquare className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Leena Chat</span>
+            <MessageSquare className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+            <span>Ask Lucia</span>
           </button>
 
           <button
             type="button"
             onClick={() => navigateTo('invite_friends')}
             title="Open Referral UID & Referral Link Table"
-            className="text-right px-2.5 py-1 rounded-lg bg-[#0B0E11] border border-[#2B3139] hover:border-[#F0B90B] transition-colors"
+            className="text-right px-1.5 sm:px-2.5 py-0.5 sm:py-1 rounded-lg bg-[#0B0E11] border border-[#2B3139] hover:border-[#F0B90B] transition-colors shrink-0 cursor-pointer"
           >
-            <div className="text-[10px] text-[#848E9C] leading-none">UID</div>
-            <div className="text-xs font-mono font-bold text-[#F0B90B] leading-tight mt-0.5">
+            <div className="text-[9px] sm:text-[10px] text-[#848E9C] leading-none">UID</div>
+            <div className="text-[10px] sm:text-xs font-mono font-bold text-[#F0B90B] leading-tight mt-0.5 whitespace-nowrap">
               {tradingState.user.tradeEngineUid}
             </div>
           </button>
@@ -1555,17 +1605,16 @@ export default function App() {
               <div className="text-[11px] text-[#848E9C] truncate">{tradingState.user.email}</div>
             </div>
 
-            {/* Ordered Menu Options: 1. Dashboard, 2. Engine (next to Dashboard), 3. Wealth Plan, Assets, Genealogy, My Earnings */}
+            {/* Ordered Menu Options: 1. Dashboard, 2. Assets, 3. Wealth Plan (right after Assets), 4. Engine, Genealogy, My Earnings */}
             <nav className="flex-1 overflow-y-auto py-2 px-2 space-y-0.5">
-              {(() => {
-                const dashboardItem = PRIMARY_MENU_ITEMS[0];
-                const Icon = dashboardItem.icon;
-                const active = route === dashboardItem.route;
+              {PRIMARY_MENU_ITEMS.slice(0, 3).map((item) => {
+                const Icon = item.icon;
+                const active = route === item.route;
                 return (
                   <button
-                    key={dashboardItem.route}
+                    key={item.route}
                     type="button"
-                    onClick={() => navigateTo(dashboardItem.route)}
+                    onClick={() => navigateTo(item.route)}
                     className={`w-full min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-sm font-medium transition-colors ${
                       active
                         ? 'bg-[#F0B90B]/15 text-[#F0B90B] font-semibold'
@@ -1573,12 +1622,12 @@ export default function App() {
                     }`}
                   >
                     <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-[#F0B90B]' : 'text-[#848E9C]'}`} />
-                    <span>{dashboardItem.label}</span>
+                    <span>{item.label}</span>
                   </button>
                 );
-              })()}
+              })}
 
-              {/* Expandable Engine Group immediately next to Dashboard */}
+              {/* Expandable Engine Group */}
               <div className="pt-0.5">
                 <button
                   type="button"
@@ -1634,7 +1683,7 @@ export default function App() {
                 )}
               </div>
 
-              {PRIMARY_MENU_ITEMS.slice(1).map((item) => {
+              {PRIMARY_MENU_ITEMS.slice(3).map((item) => {
                 const Icon = item.icon;
                 const active = route === item.route;
                 return (
@@ -1713,19 +1762,6 @@ export default function App() {
                       <span className="w-1.5 h-1.5 rounded-full bg-[#0ECB81]/70 shrink-0" />
                       <Calculator className="w-3.5 h-3.5 shrink-0 text-[#0ECB81]" />
                       <span className="truncate">5. ROI on ROI calculator</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigateTo('my_earnings')}
-                      className={`w-full min-h-[36px] px-2.5 rounded-lg flex items-center gap-2 text-xs transition-colors cursor-pointer ${
-                        route === 'my_earnings'
-                          ? 'bg-[#0ECB81]/25 text-[#0ECB81] font-bold border border-[#0ECB81]/40'
-                          : 'text-[#6EE7B7] hover:bg-[#0ECB81]/15 hover:text-[#0ECB81] font-medium'
-                      }`}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#0ECB81]/70 shrink-0" />
-                      <Coins className="w-3.5 h-3.5 shrink-0 text-[#0ECB81]" />
-                      <span className="truncate">View All 4 Sections</span>
                     </button>
                   </div>
                 )}
@@ -1866,6 +1902,8 @@ export default function App() {
             referralTreeLoading={memberTreeLoading}
             referralTreeError={memberTreeError}
             onRefreshReferralTree={loadMemberReferralTree}
+            onClaimRank={handleClaimRankReward}
+            onClaimRankBonus={handleClaimRankBonus}
             onNavigate={(nextRoute) => {
               if (nextRoute === 'assets') setAssetsInitialMode('DEPOSIT');
               navigateTo(nextRoute);
@@ -1959,6 +1997,7 @@ export default function App() {
             onInvest={handleInvestFixedPlan}
             onSettle={handleSettleFixedPlan}
             onClaimRank={handleClaimRankReward}
+            onClaimRankBonus={handleClaimRankBonus}
             onUpdateAdmin={handleUpdateBusinessPlanAdmin}
             onNavigate={navigateTo}
           />
@@ -2057,6 +2096,7 @@ export default function App() {
           <KycView
             user={tradingState.user}
             kyc={tradingState.kyc}
+            googleAuthenticatorEnabled={Boolean(tradingState.googleAuthenticatorEnabled)}
             networkStats={tradingState.networkStats}
             referralTree={memberReferralTree}
             onSubmitKyc={handleSubmitKyc}
@@ -2142,6 +2182,7 @@ export default function App() {
             onRefreshReferralTree={loadMemberReferralTree}
             onStateUpdated={setTradingState}
             onClaimRank={handleClaimRankReward}
+            onClaimRankBonus={handleClaimRankBonus}
             onSettleOrder={handleSettleFixedPlan}
             onNavigate={navigateTo}
             onOpenRoiCalculator={() => setRoiCalculatorOpen(true)}
@@ -2177,16 +2218,30 @@ export default function App() {
         </Suspense>
       </main>
 
-      {/* Floating Leena Support Launcher */}
-      <button
-        type="button"
-        onClick={() => setLeenaChatOpen(true)}
-        aria-label="Open Leena AI Chatbot"
-        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 px-4 py-3 rounded-full bg-[#0ECB81] text-[#0B0E11] font-bold text-xs shadow-2xl shadow-[#0ECB81]/25 hover:bg-[#0ECB81]/90 transition-transform active:scale-95 cursor-pointer"
-      >
-        <MessageSquare className="w-4 h-4" />
-        <span>Ask Leena</span>
-      </button>
+      {/* Auto-Dismissing Login / Registration Success Pop-up */}
+      {authSuccessPopup && (
+        <div
+          className="fixed top-6 left-1/2 -translate-x-1/2 z-[95] pointer-events-none px-4 w-full max-w-sm"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="bg-[#181A20] border border-[#0ECB81] rounded-2xl px-5 py-3.5 shadow-2xl shadow-black/60 flex items-center gap-3 pointer-events-auto">
+            <div className="w-9 h-9 rounded-xl bg-[#0ECB81]/15 border border-[#0ECB81]/40 flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5 text-[#0ECB81]" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-extrabold text-[#0ECB81]">
+                {authSuccessPopup.mode === 'register'
+                  ? 'Registration Successfully'
+                  : 'Login Successfully'}
+              </div>
+              <div className="text-[11px] font-mono text-[#EAECEF] truncate">
+                UID: {authSuccessPopup.uid}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Order Execution Detail Modal */}
       {inspectedOrder && (
@@ -2209,7 +2264,7 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Leena AI Support & Case Escalation Modal */}
+      {/* Lucia AI Support & Case Escalation Modal */}
       {leenaChatOpen && (
         <Suspense fallback={null}>
           <LeenaChatModal
@@ -2217,6 +2272,7 @@ export default function App() {
             onClose={() => setLeenaChatOpen(false)}
             user={tradingState.user}
             kyc={tradingState.kyc}
+            googleAuthenticatorEnabled={Boolean(tradingState.googleAuthenticatorEnabled)}
             fixedInvestments={tradingState.fixedInvestments}
             usdtFree={tradingState.wallets.find((w) => w.asset === 'USDT')?.free || 0}
           />

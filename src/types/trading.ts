@@ -541,6 +541,33 @@ export interface BusinessPlanAdminConfig {
   planUpdatedAt: string;
 }
 
+export interface RankBonusProgressEntry {
+  instantTxHash?: string;
+  instantClaimedAt?: string;
+  weeklyClaimedCount: number;
+  lastWeeklyClaimedAt?: string | null;
+  dailyClaimedCount: number;
+  lastDailyClaimedAt?: string | null;
+}
+
+export interface RankBonusClaimRecord {
+  id: string;
+  txNumber: string;
+  rankId: string;
+  rankName: string;
+  bonusType: 'INSTANT' | 'WEEKLY' | 'DAILY';
+  cycleIndex?: number;
+  grossAmountUsdt: number;
+  adminFeePct: number;
+  adminFeeUsdt: number;
+  netAmountUsdt: number;
+  fromHotWallet: string;
+  toWalletAddress: string;
+  txHash: string;
+  explorerUrl?: string;
+  claimedAt: string;
+}
+
 export interface NetworkTreeStats {
   directReferrals: number;
   selfInvestmentUsdt: number;
@@ -555,6 +582,8 @@ export interface NetworkTreeStats {
   rankConsumedVolumeUsdt?: number;
   withdrawnPrincipalUsdt?: number;
   settledWithdrawablePoolUsdt?: number;
+  rankBonusProgress?: Record<string, RankBonusProgressEntry>;
+  rankBonusClaims?: RankBonusClaimRecord[];
 }
 
 export type LevelRoiPayoutStatus =
@@ -638,6 +667,7 @@ export interface TradingState {
   verifiedOriginBep20Wallet?: string;
   verifiedOriginDepositTxHash?: string;
   bscDepositConfig?: BscPublicDepositConfig;
+  googleAuthenticatorEnabled?: boolean;
 }
 
 /* --- BACK OFFICE SUPER ADMIN INFRASTRUCTURE & LEVEL-WISE REFERRAL TREE --- */
@@ -765,6 +795,7 @@ export interface AdminBackOfficeSnapshot {
   bscTreasuryConfig?: BscTreasuryConfig;
   bscSignerConfigured?: boolean;
   bscSignerAddress?: string | null;
+  googleAuthenticatorEnabled?: boolean;
 }
 
 /* --- LEENA SUPPORT CHATBOT & ADMIN RESOLUTION CASES --- */

@@ -477,8 +477,17 @@ export const KycView: React.FC<{
     backDocumentName?: string;
     backDocumentDataUrl?: string;
   }) => Promise<void>;
+  googleAuthenticatorEnabled?: boolean;
   onStateUpdated?: (state: TradingState) => void;
-}> = ({ user, kyc, networkStats, referralTree, onSubmitKyc, onStateUpdated }) => {
+}> = ({
+  user,
+  kyc,
+  googleAuthenticatorEnabled = false,
+  networkStats,
+  referralTree,
+  onSubmitKyc,
+  onStateUpdated,
+}) => {
   const [country, setCountry] = useState(kyc.country || 'United States');
   const [documentType, setDocumentType] = useState<KycDetails['documentType']>(kyc.documentType || 'National ID');
   const [documentNumber, setDocumentNumber] = useState('');
@@ -505,6 +514,18 @@ export const KycView: React.FC<{
   const [walletTotpInput, setWalletTotpInput] = useState('');
   const [walletVerifyLoading, setWalletVerifyLoading] = useState(false);
   const [walletFeedback, setWalletFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Member Panel User Data Reset (authorized by PLATFORM_DATA_RESET_KEY)
+  const [dataResetKeyConfigured, setDataResetKeyConfigured] = useState<boolean | null>(null);
+  const [memberResetMode, setMemberResetMode] = useState<'TRADING_AND_ACTIVITY' | 'FULL_MEMBER_DATA'>(
+    'TRADING_AND_ACTIVITY'
+  );
+  const [memberResetKeyInput, setMemberResetKeyInput] = useState('');
+  const [memberResetConfirm, setMemberResetConfirm] = useState('');
+  const [memberResetLoading, setMemberResetLoading] = useState(false);
+  const [memberResetMsg, setMemberResetMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null
+  );
 
   const userReferralUid = user.tradeEngineUid;
   const referralLink =
@@ -563,6 +584,76 @@ export const KycView: React.FC<{
     };
   }, [kyc.hasFrontDocument, kyc.hasBackDocument, kyc.updatedAt]);
 
+  useEffect(() => {
+    if (!googleAuthenticatorEnabled) {
+      setAuthSetup(null);
+      setAuthVerifyCode('');
+      setWalletTotpInput('');
+    }
+  }, [googleAuthenticatorEnabled]);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<{ resetKeyConfigured: boolean }>('/api/data-reset/status')
+      .then((res) => {
+        if (active) setDataResetKeyConfigured(Boolean(res.resetKeyConfigured));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleMemberDataReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMemberResetMsg(null);
+    if (memberResetConfirm.trim().toUpperCase() !== 'RESET') {
+      setMemberResetMsg({
+        type: 'err',
+        text: 'Please type RESET in the confirmation box to proceed.',
+      });
+      return;
+    }
+    setMemberResetLoading(true);
+    try {
+      const res = await apiFetch<{
+        mode: 'TRADING_AND_ACTIVITY' | 'FULL_MEMBER_DATA';
+        state: TradingState;
+      }>('/api/member/data-reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          resetKey: memberResetKeyInput.trim(),
+          mode: memberResetMode,
+          confirmText: memberResetConfirm.trim(),
+        }),
+      });
+      onStateUpdated?.(res.state);
+      setMemberResetKeyInput('');
+      setMemberResetConfirm('');
+      if (res.mode === 'FULL_MEMBER_DATA') {
+        setFrontName('');
+        setFrontDataUrl('');
+        setBackName('');
+        setBackDataUrl('');
+        setBep20WalletInput('');
+      }
+      setMemberResetMsg({
+        type: 'ok',
+        text:
+          res.mode === 'FULL_MEMBER_DATA'
+            ? 'Full Member Data Reset completed. Balances, trades, Smart Yield cycles, KYC documents, payout wallets, and support cases have been cleared.'
+            : 'Trading & Activity Reset completed. Wallet balances, trades, Smart Yield cycles, and transactions have been reset to zero (KYC & payout wallet preserved).',
+      });
+    } catch (err) {
+      setMemberResetMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to reset member account data.',
+      });
+    } finally {
+      setMemberResetLoading(false);
+    }
+  };
+
   const handleInitAuthenticator = async () => {
     setWalletFeedback(null);
     setAuthSetupLoading(true);
@@ -618,23 +709,45 @@ export const KycView: React.FC<{
     setWalletFeedback(null);
     setWalletVerifyLoading(true);
     try {
-      const res = await apiFetch<{ state: TradingState }>('/api/kyc/wallet/verify', {
-        method: 'POST',
-        body: JSON.stringify({
-          bep20WalletAddress: bep20WalletInput.trim(),
-          totpCode: walletTotpInput.trim(),
-        }),
-      });
-      onStateUpdated?.(res.state);
-      setWalletTotpInput('');
-      setWalletFeedback({
-        type: 'ok',
-        text: 'BP20 (BEP20) payout wallet address verified via Google Authenticator. Wealth Plan settlements will auto-route to your verified wallet.',
-      });
+      if (googleAuthenticatorEnabled) {
+        const res = await apiFetch<{ state: TradingState }>('/api/kyc/wallet/verify', {
+          method: 'POST',
+          body: JSON.stringify({
+            bep20WalletAddress: bep20WalletInput.trim(),
+            totpCode: walletTotpInput.trim(),
+          }),
+        });
+        onStateUpdated?.(res.state);
+        setWalletTotpInput('');
+        setWalletFeedback({
+          type: 'ok',
+          text: 'BP20 (BEP20) payout wallet address verified via Google Authenticator. Wealth Plan settlements will auto-route to your verified wallet.',
+        });
+      } else {
+        const res = await apiFetch<{ bep20WalletAddress: string; state: TradingState }>(
+          '/api/wallet/bep20-payout-wallet',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              bep20WalletAddress: bep20WalletInput.trim(),
+            }),
+          }
+        );
+        onStateUpdated?.(res.state);
+        setWalletFeedback({
+          type: 'ok',
+          text: 'BP20 (BEP20) payout wallet address saved. Wealth Plan settlements will auto-route to your saved wallet.',
+        });
+      }
     } catch (err) {
       setWalletFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to verify Authenticator code and update BP20 payout wallet.',
+        text:
+          err instanceof Error
+            ? err.message
+            : googleAuthenticatorEnabled
+            ? 'Unable to verify Authenticator code and update BP20 payout wallet.'
+            : 'Unable to update BP20 payout wallet address.',
       });
     } finally {
       setWalletVerifyLoading(false);
@@ -976,32 +1089,40 @@ export const KycView: React.FC<{
         </div>
       </div>
 
-      {/* CRYPTO PAYOUT WALLETS (SELF & BP20) + DUAL OTP (EMAIL / GMAIL + GOOGLE AUTHENTICATOR) */}
+      {/* CRYPTO PAYOUT WALLETS (SELF & BP20) + OPTIONAL GOOGLE AUTHENTICATOR WHEN ENABLED BY ADMIN */}
       <section className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#2B3139] pb-4">
           <div className="space-y-1">
             <div className="text-xs font-semibold text-[#F0B90B] flex items-center gap-1.5">
               <Wallet className="w-4 h-4" />
-              <span>BP20 Payout Wallet &amp; Google Authenticator Protection</span>
+              <span>
+                {googleAuthenticatorEnabled
+                  ? 'BP20 Payout Wallet & Google Authenticator Protection'
+                  : 'BP20 (BEP20) Auto-Payout Wallet Configuration'}
+              </span>
             </div>
             <h2 className="text-lg sm:text-xl font-extrabold text-[#EAECEF]">
               BP20 (BEP20) Auto-Payout Wallet Address
             </h2>
             <p className="text-xs text-[#848E9C] max-w-3xl">
-              Upload or update your BP20 (BEP20) Mode payout address. For security, wallet additions and updates must be confirmed with your 6-digit Google Authenticator (TOTP) code. Wealth Plan returns settle automatically to your saved wallet.
+              {googleAuthenticatorEnabled
+                ? 'Upload or update your BP20 (BEP20) Mode payout address. For security, wallet additions and updates must be confirmed with your 6-digit Google Authenticator (TOTP) code. Wealth Plan returns settle automatically to your saved wallet.'
+                : 'Upload or update your BP20 (BEP20) Mode payout address. Wealth Plan returns settle automatically to your saved wallet.'}
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono shrink-0">
-            <span
-              className={`px-2.5 py-1 rounded-lg border font-bold ${
-                kyc.authenticatorEnabled
-                  ? 'bg-[#0ECB81]/15 border-[#0ECB81]/40 text-[#0ECB81]'
-                  : 'bg-[#F0B90B]/15 border-[#F0B90B]/40 text-[#F0B90B]'
-              }`}
-            >
-              Authenticator: {kyc.authenticatorEnabled ? 'LINKED' : 'NOT LINKED'}
-            </span>
-          </div>
+          {googleAuthenticatorEnabled && (
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono shrink-0">
+              <span
+                className={`px-2.5 py-1 rounded-lg border font-bold ${
+                  kyc.authenticatorEnabled
+                    ? 'bg-[#0ECB81]/15 border-[#0ECB81]/40 text-[#0ECB81]'
+                    : 'bg-[#F0B90B]/15 border-[#F0B90B]/40 text-[#F0B90B]'
+                }`}
+              >
+                Authenticator: {kyc.authenticatorEnabled ? 'LINKED' : 'NOT LINKED'}
+              </span>
+            </div>
+          )}
         </div>
 
         {walletFeedback && (
@@ -1034,118 +1155,124 @@ export const KycView: React.FC<{
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Step 1: Google Authenticator Link & Verify */}
-          <div className="lg:col-span-5 bg-[#0B0E11] border border-[#2B3139] rounded-xl p-4 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <QrCode className="w-4 h-4 text-[#F0B90B]" />
-                <h3 className="text-sm font-bold text-[#EAECEF]">
-                  1. Google Authenticator (TOTP)
-                </h3>
-              </div>
-              <button
-                type="button"
-                disabled={authSetupLoading}
-                onClick={handleInitAuthenticator}
-                className="px-3 py-1.5 rounded-lg bg-[#F0B90B]/15 hover:bg-[#F0B90B]/25 border border-[#F0B90B]/40 text-[#F0B90B] text-[11px] font-bold cursor-pointer"
-              >
-                {authSetupLoading
-                  ? 'Loading...'
-                  : authSetup
-                  ? 'Refresh QR'
-                  : kyc.authenticatorEnabled
-                  ? 'Show Setup QR'
-                  : 'Link Authenticator'}
-              </button>
-            </div>
-
-            {kyc.authenticatorEnabled && !authSetup && (
-              <div className="p-3 rounded-lg bg-[#0ECB81]/10 border border-[#0ECB81]/30 text-xs text-[#0ECB81] space-y-1">
-                <div className="font-bold flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4" />
-                  Google Authenticator Verified
+        <div className={googleAuthenticatorEnabled ? 'grid grid-cols-1 lg:grid-cols-12 gap-5' : ''}>
+          {/* Step 1: Google Authenticator Link & Verify (Rendered ONLY when Admin enables Google Authenticator) */}
+          {googleAuthenticatorEnabled && (
+            <div className="lg:col-span-5 bg-[#0B0E11] border border-[#2B3139] rounded-xl p-4 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <QrCode className="w-4 h-4 text-[#F0B90B]" />
+                  <h3 className="text-sm font-bold text-[#EAECEF]">
+                    1. Google Authenticator (TOTP)
+                  </h3>
                 </div>
-                <p className="text-[11px] text-[#EAECEF]/85">
-                  Your 6-digit TOTP token is active for saving or updating KYC payout wallet addresses.
-                </p>
+                <button
+                  type="button"
+                  disabled={authSetupLoading}
+                  onClick={handleInitAuthenticator}
+                  className="px-3 py-1.5 rounded-lg bg-[#F0B90B]/15 hover:bg-[#F0B90B]/25 border border-[#F0B90B]/40 text-[#F0B90B] text-[11px] font-bold cursor-pointer"
+                >
+                  {authSetupLoading
+                    ? 'Loading...'
+                    : authSetup
+                    ? 'Refresh QR'
+                    : kyc.authenticatorEnabled
+                    ? 'Show Setup QR'
+                    : 'Link Authenticator'}
+                </button>
               </div>
-            )}
 
-            {!kyc.authenticatorEnabled && !authSetup && (
-              <p className="text-xs text-[#848E9C] leading-relaxed">
-                Click <strong className="text-[#EAECEF]">Link Authenticator</strong> to generate your unique TOTP QR code and setup key, then scan it in Google Authenticator before updating wallet addresses.
-              </p>
-            )}
-
-            {authSetup && (
-              <form onSubmit={handleConfirmAuthenticator} className="space-y-3 pt-1">
-                <div className="flex justify-center bg-white rounded-xl p-3 w-fit mx-auto">
-                  <QrCodeCanvas
-                    value={authSetup.otpauthUri}
-                    size={164}
-                    label="Scan in Google Authenticator"
-                  />
-                </div>
-                <div className="p-2.5 rounded-lg bg-[#181A20] border border-[#2B3139] flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[10px] text-[#848E9C]">Manual Base32 Key</div>
-                    <div className="text-xs font-mono font-bold text-[#F0B90B] truncate">
-                      {authSetup.secret}
-                    </div>
+              {kyc.authenticatorEnabled && !authSetup && (
+                <div className="p-3 rounded-lg bg-[#0ECB81]/10 border border-[#0ECB81]/30 text-xs text-[#0ECB81] space-y-1">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4" />
+                    Google Authenticator Verified
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopyRef('secret', authSetup.secret)}
-                    className="px-2.5 py-1 rounded bg-[#2B3139] text-[#EAECEF] text-[10px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    {copiedRefKey === 'secret' ? (
-                      <Check className="w-3 h-3 text-[#0ECB81]" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                    <span>{copiedRefKey === 'secret' ? 'Copied' : 'Copy'}</span>
-                  </button>
+                  <p className="text-[11px] text-[#EAECEF]/85">
+                    Your 6-digit TOTP token is active for saving or updating KYC payout wallet addresses.
+                  </p>
                 </div>
+              )}
 
-                {!authSetup.alreadyEnabled && (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      required
-                      value={authVerifyCode}
-                      onChange={(e) => setAuthVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="Enter 6-digit TOTP code"
-                      className="flex-1 h-10 px-3 bg-[#181A20] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+              {!kyc.authenticatorEnabled && !authSetup && (
+                <p className="text-xs text-[#848E9C] leading-relaxed">
+                  Click <strong className="text-[#EAECEF]">Link Authenticator</strong> to generate your unique TOTP QR code and setup key, then scan it in Google Authenticator before updating wallet addresses.
+                </p>
+              )}
+
+              {authSetup && (
+                <form onSubmit={handleConfirmAuthenticator} className="space-y-3 pt-1">
+                  <div className="flex justify-center bg-white rounded-xl p-3 w-fit mx-auto">
+                    <QrCodeCanvas
+                      value={authSetup.otpauthUri}
+                      size={164}
+                      label="Scan in Google Authenticator"
                     />
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[#181A20] border border-[#2B3139] flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] text-[#848E9C]">Manual Base32 Key</div>
+                      <div className="text-xs font-mono font-bold text-[#F0B90B] truncate">
+                        {authSetup.secret}
+                      </div>
+                    </div>
                     <button
-                      type="submit"
-                      disabled={authConfirmLoading || authVerifyCode.length !== 6}
-                      className="h-10 px-4 rounded-lg bg-[#0ECB81] hover:bg-[#10D88B] disabled:opacity-50 text-[#0B0E11] font-extrabold text-xs whitespace-nowrap cursor-pointer"
+                      type="button"
+                      onClick={() => handleCopyRef('secret', authSetup.secret)}
+                      className="px-2.5 py-1 rounded bg-[#2B3139] text-[#EAECEF] text-[10px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
                     >
-                      {authConfirmLoading ? 'Verifying...' : 'Activate'}
+                      {copiedRefKey === 'secret' ? (
+                        <Check className="w-3 h-3 text-[#0ECB81]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{copiedRefKey === 'secret' ? 'Copied' : 'Copy'}</span>
                     </button>
                   </div>
-                )}
-              </form>
-            )}
-          </div>
 
-          {/* Step 2: Paste BP20 Wallet & Verify via Google Authenticator OTP */}
+                  {!authSetup.alreadyEnabled && (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={authVerifyCode}
+                        onChange={(e) => setAuthVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="Enter 6-digit TOTP code"
+                        className="flex-1 h-10 px-3 bg-[#181A20] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={authConfirmLoading || authVerifyCode.length !== 6}
+                        className="h-10 px-4 rounded-lg bg-[#0ECB81] hover:bg-[#10D88B] disabled:opacity-50 text-[#0B0E11] font-extrabold text-xs whitespace-nowrap cursor-pointer"
+                      >
+                        {authConfirmLoading ? 'Verifying...' : 'Activate'}
+                      </button>
+                    </div>
+                  )}
+                </form>
+              )}
+            </div>
+          )}
+
+          {/* Step 2 (or standalone when Authenticator disabled): Paste BP20 Wallet */}
           <form
             onSubmit={handleVerifyAndSaveWallets}
-            className="lg:col-span-7 bg-[#0B0E11] border border-[#2B3139] rounded-xl p-4 space-y-4"
+            className={`${googleAuthenticatorEnabled ? 'lg:col-span-7' : ''} bg-[#0B0E11] border border-[#2B3139] rounded-xl p-4 space-y-4`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-[#EAECEF]">
-                2. Paste BP20 Wallet Address &amp; Verify via Google Authenticator
+                {googleAuthenticatorEnabled
+                  ? '2. Paste BP20 Wallet Address & Verify via Google Authenticator'
+                  : 'Paste BP20 (BEP20) Wallet Address'}
               </h3>
-              <span className="px-2 py-0.5 rounded bg-[#0ECB81]/10 border border-[#0ECB81]/30 text-[10px] font-mono font-bold text-[#0ECB81] inline-flex items-center gap-1">
-                <ShieldCheck className="w-3 h-3" />
-                Google Authenticator TOTP Required
-              </span>
+              {googleAuthenticatorEnabled && (
+                <span className="px-2 py-0.5 rounded bg-[#0ECB81]/10 border border-[#0ECB81]/30 text-[10px] font-mono font-bold text-[#0ECB81] inline-flex items-center gap-1">
+                  <ShieldCheck className="w-3 h-3" />
+                  Google Authenticator TOTP Required
+                </span>
+              )}
             </div>
 
             <div>
@@ -1161,40 +1288,54 @@ export const KycView: React.FC<{
               />
             </div>
 
-            <div className="p-3.5 rounded-xl bg-[#181A20] border border-[#2B3139] space-y-3">
-              <div>
-                <label className="block text-[11px] text-[#848E9C] mb-1">
-                  6-Digit Google Authenticator OTP
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={walletTotpInput}
-                  onChange={(e) => setWalletTotpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="Enter 6-digit Authenticator OTP"
-                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#0ECB81] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
-                />
-              </div>
+            {googleAuthenticatorEnabled ? (
+              <div className="p-3.5 rounded-xl bg-[#181A20] border border-[#2B3139] space-y-3">
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">
+                    6-Digit Google Authenticator OTP
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={walletTotpInput}
+                    onChange={(e) => setWalletTotpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Enter 6-digit Authenticator OTP"
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#0ECB81] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+                  />
+                </div>
 
+                <button
+                  type="submit"
+                  disabled={
+                    walletVerifyLoading ||
+                    !kyc.authenticatorEnabled ||
+                    walletTotpInput.length !== 6 ||
+                    !bep20WalletInput.trim()
+                  }
+                  className="w-full h-10 rounded-xl bg-[#0ECB81] hover:bg-[#10D88B] disabled:opacity-50 text-[#0B0E11] font-extrabold text-xs cursor-pointer"
+                >
+                  {walletVerifyLoading
+                    ? 'Verifying Authenticator & Saving BP20 Wallet...'
+                    : kyc.bep20WalletAddress
+                    ? 'Verify Google Authenticator & Update BP20 Wallet'
+                    : 'Verify Google Authenticator & Save BP20 Wallet'}
+                </button>
+              </div>
+            ) : (
               <button
                 type="submit"
-                disabled={
-                  walletVerifyLoading ||
-                  !kyc.authenticatorEnabled ||
-                  walletTotpInput.length !== 6 ||
-                  !bep20WalletInput.trim()
-                }
+                disabled={walletVerifyLoading || !bep20WalletInput.trim()}
                 className="w-full h-10 rounded-xl bg-[#0ECB81] hover:bg-[#10D88B] disabled:opacity-50 text-[#0B0E11] font-extrabold text-xs cursor-pointer"
               >
                 {walletVerifyLoading
-                  ? 'Verifying Authenticator & Saving BP20 Wallet...'
+                  ? 'Saving BP20 Wallet...'
                   : kyc.bep20WalletAddress
-                  ? 'Verify Google Authenticator & Update BP20 Wallet'
-                  : 'Verify Google Authenticator & Save BP20 Wallet'}
+                  ? 'Update BP20 (BEP20) Payout Wallet'
+                  : 'Save BP20 (BEP20) Payout Wallet'}
               </button>
-            </div>
+            )}
           </form>
         </div>
       </section>
@@ -1294,6 +1435,135 @@ export const KycView: React.FC<{
             <div className="text-sm font-bold text-[#EAECEF] mt-0.5">+54.00% USDT</div>
           </div>
         </div>
+      </section>
+
+      {/* Member Panel User Data Reset (Authorized via PLATFORM_DATA_RESET_KEY) */}
+      <section className="bg-[#181A20] border border-[#F6465D]/30 rounded-2xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#2B3139] pb-4">
+          <div className="space-y-1">
+            <div className="text-xs font-semibold text-[#F6465D] flex items-center gap-1.5">
+              <RefreshCw className="w-4 h-4" />
+              <span>Account Data Reset (Variable Authorization)</span>
+            </div>
+            <h2 className="text-lg sm:text-xl font-extrabold text-[#EAECEF]">
+              Reset Member Panel User Data
+            </h2>
+            <p className="text-xs text-[#848E9C] max-w-3xl">
+              Reset your Member Panel data back to a clean starting state using the server-configured{' '}
+              <code className="text-[#EAECEF]">PLATFORM_DATA_RESET_KEY</code> variable. Your Trade Engine UID ({user.tradeEngineUid}) and login credentials remain active.
+            </p>
+          </div>
+          {dataResetKeyConfigured !== null && (
+            <span
+              className={`px-2.5 py-1 rounded-lg border text-[10px] font-mono font-bold shrink-0 ${
+                dataResetKeyConfigured
+                  ? 'bg-[#0ECB81]/10 border-[#0ECB81]/40 text-[#0ECB81]'
+                  : 'bg-[#2B3139]/60 border-[#363C45] text-[#848E9C]'
+              }`}
+            >
+              PLATFORM_DATA_RESET_KEY: {dataResetKeyConfigured ? 'CONFIGURED' : 'UNSET'}
+            </span>
+          )}
+        </div>
+
+        {memberResetMsg && (
+          <div
+            className={`px-4 py-3 rounded-xl border text-xs font-medium ${
+              memberResetMsg.type === 'ok'
+                ? 'bg-[#0ECB81]/10 border-[#0ECB81]/30 text-[#0ECB81]'
+                : 'bg-[#F6465D]/10 border-[#F6465D]/30 text-[#F6465D]'
+            }`}
+          >
+            {memberResetMsg.text}
+          </div>
+        )}
+
+        <form onSubmit={handleMemberDataReset} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setMemberResetMode('TRADING_AND_ACTIVITY')}
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                memberResetMode === 'TRADING_AND_ACTIVITY'
+                  ? 'bg-[#F0B90B]/10 border-[#F0B90B]'
+                  : 'bg-[#0B0E11] border-[#2B3139] hover:border-[#363C45]'
+              }`}
+            >
+              <div className="text-xs font-bold text-[#EAECEF]">
+                Option 1 · Trading &amp; Activity Reset
+              </div>
+              <p className="text-[11px] text-[#848E9C] mt-1">
+                Resets wallet balances to 0.00, clears Spot/AI orders, Smart Yield cycles, Futures/Options/P2P, transactions, rewards &amp; commissions. Keeps KYC &amp; BP20 wallet.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMemberResetMode('FULL_MEMBER_DATA')}
+              className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                memberResetMode === 'FULL_MEMBER_DATA'
+                  ? 'bg-[#F6465D]/10 border-[#F6465D]'
+                  : 'bg-[#0B0E11] border-[#2B3139] hover:border-[#363C45]'
+              }`}
+            >
+              <div className="text-xs font-bold text-[#F6465D]">
+                Option 2 · Full Member Data Reset
+              </div>
+              <p className="text-[11px] text-[#848E9C] mt-1">
+                Clears all trading, wallet &amp; cycle data PLUS KYC verification/documents, BP20 payout wallet, API keys &amp; support cases. Keeps UID &amp; login intact.
+              </p>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] text-[#848E9C] mb-1">
+                PLATFORM_DATA_RESET_KEY
+              </label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={memberResetKeyInput}
+                onChange={(e) => setMemberResetKeyInput(e.target.value)}
+                placeholder="Enter server reset variable key"
+                className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F6465D] rounded-lg text-xs font-mono text-[#EAECEF] outline-none"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-[#848E9C] mb-1">
+                Type <span className="font-mono font-bold text-[#EAECEF]">RESET</span> to confirm
+              </label>
+              <input
+                type="text"
+                required
+                value={memberResetConfirm}
+                onChange={(e) => setMemberResetConfirm(e.target.value)}
+                placeholder="Type RESET"
+                className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F6465D] rounded-lg text-xs font-mono text-[#EAECEF] outline-none"
+              />
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={
+              memberResetLoading ||
+              !memberResetKeyInput.trim() ||
+              memberResetConfirm.trim().toUpperCase() !== 'RESET'
+            }
+            className="px-5 h-10 rounded-xl bg-[#F6465D] hover:bg-[#FF5B71] disabled:opacity-50 text-white font-bold text-xs cursor-pointer inline-flex items-center gap-2"
+          >
+            <Trash2 className="w-4 h-4" />
+            <span>
+              {memberResetLoading
+                ? 'Resetting Member Data...'
+                : memberResetMode === 'FULL_MEMBER_DATA'
+                ? 'Execute Full Member Data Reset'
+                : 'Execute Trading & Activity Reset'}
+            </span>
+          </button>
+        </form>
       </section>
     </div>
   );
@@ -1700,8 +1970,8 @@ export const MoreOptionsView: React.FC<{
         ]
       : []),
     { route: 'dashboard', title: 'Member Dashboard', desc: 'Bird’s-eye view of invested USDT, running cycle, withdrawals & complete business plan' },
-    { route: 'business_plan', title: 'Wealth Plan & Rank Plan', desc: '7D–56D Smart Yield Returns, 12-Level ROI-on-ROI & Ranks' },
     { route: 'assets', title: 'Assets & Wallets', desc: 'USDT deposits, withdrawals & portfolio balances' },
+    { route: 'business_plan', title: 'Wealth Plan & Rank Plan', desc: '7D–56D Smart Yield Returns, 12-Level ROI-on-ROI & Ranks' },
     { route: 'terminal', title: 'Spot Terminal', desc: 'Limit, Market, Stop-Limit, OCO & Trailing Stop' },
     { route: 'futures', title: 'Futures Perpetual', desc: 'Up to 125x leverage Cross & Isolated margin' },
     { route: 'options', title: 'Options Chain', desc: 'USDT-settled Calls, Puts & live Greeks' },

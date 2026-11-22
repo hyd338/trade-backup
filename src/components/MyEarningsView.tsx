@@ -18,22 +18,21 @@ import {
   RefreshCw,
   Search,
   TrendingUp,
-  Unlock,
   Users,
-  Wallet,
   X,
 } from 'lucide-react';
 import { useBackNavigation } from '../context/NavigationContext';
 import {
   FIXED_INVESTMENT_PLANS,
   LEVEL_COMMISSION_RULES,
-  LEVEL_UNLOCK_MILESTONES,
+  RANK_HOT_WALLET_ADDRESS,
   RANK_REWARD_TIERS,
   computeFreshRankLegVolumes,
   computeUnlockedLevels,
   formatCycleDurationLabel,
   getMinRequiredSmartYieldUsdt,
   getPreviousVolumeRankId,
+  getRankPeriodicBonusStatus,
   hasActiveSmartYieldPlan,
   isRankQualified,
 } from '../data/businessPlan';
@@ -49,7 +48,6 @@ import type {
   UserProfile,
   WalletTransaction,
 } from '../types/trading';
-import { apiFetch } from '../utils/api';
 import { formatDateTime } from '../utils/format';
 import { UidInput } from './UidInput';
 
@@ -70,7 +68,22 @@ interface MyEarningsViewProps {
   section?: MyEarningsSection;
   onRefreshReferralTree?: () => void;
   onStateUpdated?: (nextState: TradingState) => void;
-  onClaimRank: (rankId: string) => Promise<void>;
+  onClaimRank: (rankId: string) => Promise<{
+    netInstantUsdt?: number;
+    txHash?: string;
+    fromHotWallet?: string;
+    explorerUrl?: string;
+  } | void>;
+  onClaimRankBonus?: (
+    rankId: string,
+    bonusType: 'WEEKLY' | 'DAILY'
+  ) => Promise<{
+    netBonusUsdt?: number;
+    txHash?: string;
+    fromHotWallet?: string;
+    explorerUrl?: string;
+    cycleIndex?: number;
+  } | void>;
   onSettleOrder?: (orderId: string, simulateMaturity?: boolean) => Promise<void>;
   onNavigate: (route: AppRoute) => void;
   onOpenRoiCalculator?: () => void;
@@ -97,8 +110,8 @@ function formatCountdown(maturesAtIso: string, nowMs: number): {
 
 export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
   user,
-  kyc,
-  verifiedOriginBep20Wallet,
+  kyc: _kyc,
+  verifiedOriginBep20Wallet: _verifiedOriginBep20Wallet,
   fixedInvestments,
   walletTransactions,
   levelCommissions = [],
@@ -109,8 +122,9 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
   referralTreeLoading = false,
   section = 'all',
   onRefreshReferralTree,
-  onStateUpdated,
+  onStateUpdated: _onStateUpdated,
   onClaimRank,
+  onClaimRankBonus,
   onSettleOrder,
   onNavigate,
   onOpenRoiCalculator,
@@ -126,68 +140,8 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
   const [reportMemberUidFilter, setReportMemberUidFilter] = useState<string>('ALL');
   const [ledgerLevelFilter, setLedgerLevelFilter] = useState<number | 'ALL'>('ALL');
 
-  const isEvmAddr = (v?: string) => Boolean(v && /^0x[a-fA-F0-9]{40}$/.test(v.trim()));
-  const currentBep20Wallet = useMemo(() => {
-    const candidates = [
-      verifiedOriginBep20Wallet,
-      kyc?.bep20WalletAddress,
-      kyc?.selfCryptoWalletAddress,
-    ];
-    for (const c of candidates) {
-      if (isEvmAddr(c)) return c!.trim();
-    }
-    return '';
-  }, [verifiedOriginBep20Wallet, kyc?.bep20WalletAddress, kyc?.selfCryptoWalletAddress]);
-
-  const [bep20WalletInput, setBep20WalletInput] = useState(currentBep20Wallet);
-  const [savingBep20Wallet, setSavingBep20Wallet] = useState(false);
-
   useEffect(() => {
-    if (currentBep20Wallet && !bep20WalletInput) {
-      setBep20WalletInput(currentBep20Wallet);
-    }
-  }, [currentBep20Wallet, bep20WalletInput]);
-
-  const handleSaveBep20PayoutWallet = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = bep20WalletInput.trim();
-    if (!isEvmAddr(cleaned)) {
-      setFeedback({
-        type: 'err',
-        text: 'Please enter a valid BNB Smart Chain (BEP20) wallet address starting with 0x (42 characters).',
-      });
-      return;
-    }
-    setSavingBep20Wallet(true);
-    setFeedback(null);
-    try {
-      const res = await apiFetch<{ bep20WalletAddress: string; state: TradingState }>(
-        '/api/wallet/bep20-payout-wallet',
-        {
-          method: 'POST',
-          body: JSON.stringify({ bep20WalletAddress: cleaned }),
-        }
-      );
-      if (onStateUpdated && res.state) {
-        onStateUpdated(res.state);
-      }
-      setBep20WalletInput(res.bep20WalletAddress);
-      setFeedback({
-        type: 'ok',
-        text: `BEP20 automatic payout wallet saved (${res.bep20WalletAddress.slice(0, 8)}...${res.bep20WalletAddress.slice(-6)}). Future Level-Wise ROI-on-ROI commissions will auto-pay directly to this address.`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to save BEP20 wallet address.',
-      });
-    } finally {
-      setSavingBep20Wallet(false);
-    }
-  };
-
-  useEffect(() => {
-    if (section !== 'all' && section !== 'self_investment') return;
+    if (section !== 'all' && section !== 'self_investment' && section !== 'rank') return;
     setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
@@ -614,6 +568,15 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
         );
       }
 
+      const bonusStatus = getRankPeriodicBonusStatus({
+        tier,
+        admin: adminConfig,
+        claimedRankIds: networkStats.claimedRankIds,
+        rankBonusProgress: networkStats.rankBonusProgress,
+        nowMs,
+      });
+      const latestTx = (networkStats.rankBonusClaims || []).find((c) => c.rankId === tier.id);
+
       return {
         tier,
         effectiveInstant,
@@ -623,41 +586,75 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
         claimed,
         qualified,
         progressPct,
+        bonusStatus,
+        latestTx,
       };
     });
-  }, [networkStats, adminConfig, effectiveStrongLegUsdt, effectiveWeakerLegUsdt, freshVolumes]);
+  }, [networkStats, adminConfig, effectiveStrongLegUsdt, effectiveWeakerLegUsdt, freshVolumes, nowMs]);
 
   const claimedRanksCount = rankRows.filter((r) => r.claimed).length;
-  const qualifiedUnclaimedCount = rankRows.filter((r) => r.qualified && !r.claimed).length;
-  const highestRank =
-    [...rankRows].reverse().find((r) => r.claimed || r.qualified)?.tier.name ||
-    'Not Qualified Yet';
 
-  const totalCombinedYieldEarningsUsdt = Number(
-    (
-      selfStats.totalNetProfit +
-      recordedLevelCommissionUsdt +
-      (networkStats.totalRankRewardsUsdt || 0)
-    ).toFixed(2)
-  );
-
-  const handleClaim = async (rankId: string) => {
+  const handleClaim = async (rankId: string, rankName?: string) => {
     setBusyKey(`rank-${rankId}`);
     setFeedback(null);
     try {
-      await onClaimRank(rankId);
+      const res = await onClaimRank(rankId);
+      const txHash = res && typeof res === 'object' ? res.txHash : undefined;
+      const netAmt = res && typeof res === 'object' ? res.netInstantUsdt : undefined;
       setFeedback({
         type: 'ok',
-        text: 'Rank achievement instant reward credited to your USDT wallet.',
+        text: txHash
+          ? `${rankName || 'Rank'} Instant Reward (${netAmt ? `$${netAmt.toFixed(2)} ` : ''}USDT) sent from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}! Tx: ${txHash}`
+          : `Rank achievement instant reward claimed from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}.`,
       });
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to claim rank reward.',
+        text: err instanceof Error ? err.message : 'Unable to claim rank reward from Hot Wallet.',
       });
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const handleClaimPeriodicBonus = async (
+    rankId: string,
+    rankName: string,
+    bonusType: 'WEEKLY' | 'DAILY'
+  ) => {
+    if (!onClaimRankBonus) return;
+    setBusyKey(`rank-${rankId}-${bonusType}`);
+    setFeedback(null);
+    try {
+      const res = await onClaimRankBonus(rankId, bonusType);
+      const txHash = res && typeof res === 'object' ? res.txHash : undefined;
+      const netAmt = res && typeof res === 'object' ? res.netBonusUsdt : undefined;
+      setFeedback({
+        type: 'ok',
+        text: txHash
+          ? `${rankName} ${bonusType === 'WEEKLY' ? 'Weekly' : 'Daily'} Bonus (${netAmt ? `$${netAmt.toFixed(2)} ` : ''}USDT) sent on-chain from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}! Tx: ${txHash}`
+          : `${rankName} ${bonusType === 'WEEKLY' ? 'Weekly' : 'Daily'} Bonus claimed from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : `Unable to claim ${bonusType === 'WEEKLY' ? 'weekly' : 'daily'} bonus from Hot Wallet.`,
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const formatCooldownShort = (ms: number) => {
+    if (ms <= 0) return 'Ready';
+    const d = Math.floor(ms / 86_400_000);
+    const h = Math.floor((ms % 86_400_000) / 3_600_000);
+    const m = Math.floor((ms % 3_600_000) / 60_000);
+    if (d > 0) return `${d}d ${h}h`;
+    return `${h}h ${m}m`;
   };
 
   const handleSettle = async (orderId: string, simulateMaturity = false) => {
@@ -726,7 +723,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
         )}
       </div>
 
-      {/* My Earnings Sub-Buttons (1. My Direct first, followed by Level ROI, Rank, Self-Investment & All) */}
+      {/* My Earnings Sub-Buttons (1. My Direct first, followed by Level ROI, Rank, Self-Investment & ROI Calculator) */}
       <div className="bg-[#181A20] border border-[#2B3139] rounded-xl sm:rounded-2xl p-1.5 sm:p-2.5 grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2">
         <button
           type="button"
@@ -791,18 +788,6 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
           </button>
         )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('my_earnings')}
-          className={`col-span-2 sm:col-span-1 h-7 sm:h-10 px-2 sm:px-3.5 rounded-lg sm:rounded-xl text-[10px] sm:text-xs font-bold inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-colors cursor-pointer ${
-            section === 'all'
-              ? 'bg-[#0ECB81] text-[#0B0E11]'
-              : 'bg-[#0B0E11] border border-[#2B3139] text-[#848E9C] hover:border-[#0ECB81] hover:text-[#0ECB81]'
-          }`}
-        >
-          <Coins className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
-          <span className="truncate">All 4 Sections</span>
-        </button>
       </div>
 
       {feedback && (
@@ -820,70 +805,6 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
         </div>
       )}
 
-      {/* TOP SUMMARY KPI CARDS (Highlighted Hero Section) */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4">
-        <div className="col-span-2 lg:col-span-1 bg-gradient-to-br from-[#1E232B] via-[#181A20] to-[#13171D] border-2 border-[#F0B90B]/60 rounded-2xl p-4 sm:p-5 shadow-[0_8px_28px_rgba(240,185,11,0.12)]">
-          <div className="text-xs sm:text-xs font-bold uppercase tracking-wide text-[#F0B90B]">
-            Total Yield &amp; Plan Earnings
-          </div>
-          <div className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-[#0ECB81] mt-1.5">
-            {totalCombinedYieldEarningsUsdt.toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}{' '}
-            USDT
-          </div>
-          <div className="text-[11px] font-mono text-[#EAECEF]/80 mt-1.5">
-            Self ROI + Level ROI-on-ROI + Rank Rewards
-          </div>
-        </div>
-
-        <div className="bg-gradient-to-br from-[#1C2128] to-[#181A20] border border-[#3B4350] rounded-2xl p-3.5 sm:p-5 shadow-md">
-          <div className="text-[11px] sm:text-xs font-semibold text-[#EAECEF]">Self-Investment Net ROI</div>
-          <div className="text-lg sm:text-2xl font-extrabold font-mono tabular-nums text-[#EAECEF] mt-1.5">
-            +{selfStats.totalNetProfit.toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}{' '}
-            USDT
-          </div>
-          <div className="text-[10px] sm:text-[11px] font-mono text-[#0ECB81] mt-1.5">
-            Principal: {selfStats.totalPrincipal.toLocaleString()} USDT · Avg {selfStats.weightedAvgRoiPct}% ROI
-          </div>
-        </div>
-
-        <div className="bg-gradient-to-br from-[#1C2128] to-[#181A20] border border-[#F0B90B]/40 rounded-2xl p-3.5 sm:p-5 shadow-md">
-          <div className="text-[11px] sm:text-xs font-semibold text-[#EAECEF]">Level ROI-on-ROI Income</div>
-          <div className="text-lg sm:text-2xl font-extrabold font-mono tabular-nums text-[#F0B90B] mt-1.5">
-            {recordedLevelCommissionUsdt.toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}{' '}
-            USDT
-          </div>
-          <div className="text-[10px] sm:text-[11px] font-mono text-[#848E9C] mt-1.5">
-            {unlockedLevels} / 12 Levels Open · Pool: {totalEstimatedLevelRoiUsdt.toFixed(2)} USDT
-          </div>
-        </div>
-
-        <div className="col-span-2 lg:col-span-1 bg-gradient-to-br from-[#15241F] via-[#181A20] to-[#14181D] border-2 border-[#0ECB81]/50 rounded-2xl p-4 sm:p-5 shadow-[0_8px_24px_rgba(14,203,129,0.1)]">
-          <div className="text-xs font-bold uppercase tracking-wide text-[#0ECB81]">
-            Rank Achievement Income
-          </div>
-          <div className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums text-[#0ECB81] mt-1.5">
-            {(networkStats.totalRankRewardsUsdt || 0).toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}{' '}
-            USDT
-          </div>
-          <div className="text-[11px] text-[#EAECEF] mt-1.5 truncate">
-            Current Rank: <strong className="text-[#F0B90B]">{highestRank}</strong>
-            {qualifiedUnclaimedCount > 0 && ` · ${qualifiedUnclaimedCount} ready to claim`}
-          </div>
-        </div>
-      </section>
-
       {/* SECTION 1: MY DIRECT — COMPLETE DIRECT REFERRALS INFORMATION */}
       {(section === 'all' || section === 'direct') && (
       <section className="bg-[#181A20] border border-[#2B3139] rounded-xl sm:rounded-2xl overflow-hidden">
@@ -894,9 +815,6 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
               <h2 className="text-xs sm:text-base font-bold text-[#EAECEF]">
                 1. My Direct — Complete Direct Referrals Information (Sponsor UID: {user.tradeEngineUid})
               </h2>
-              <p className="text-[10px] sm:text-xs text-[#848E9C] mt-0.5">
-                Complete count, investment status, Stronger vs Weaker leg placement, team volume, and Level 1 (20%) ROI-on-ROI earnings from every member you referred directly.
-              </p>
             </div>
           </div>
 
@@ -1214,7 +1132,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
             <Layers className="w-3.5 h-3.5 sm:w-5 sm:h-5 text-[#F0B90B] shrink-0" />
             <div>
               <h2 className="text-xs sm:text-base font-bold text-[#EAECEF]">
-                2. Level-Wise ROI on ROI Income Details (Levels 1–12 · 50% Total Distribution)
+                2. Level-Wise ROI on ROI Income Details
               </h2>
             </div>
           </div>
@@ -1229,91 +1147,6 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
               </div>
             )}
           </div>
-        </div>
-
-        {/* Instant Tier Overview Strip */}
-        <div className="px-3 py-2 sm:px-5 sm:py-3 bg-[#0B0E11]/60 border-b border-[#2B3139] grid grid-cols-1 md:grid-cols-3 gap-1.5 sm:gap-3">
-          {LEVEL_UNLOCK_MILESTONES.map((m) => (
-            <div
-              key={m.tier}
-              className="rounded-lg sm:rounded-xl border px-2.5 py-1.5 sm:px-3.5 sm:py-2.5 flex items-start gap-2 bg-[#0ECB81]/10 border-[#0ECB81]/40"
-            >
-              <Unlock className="w-3 h-3 sm:w-4 sm:h-4 text-[#0ECB81] shrink-0 mt-0.5" />
-              <div className="text-[10px] sm:text-[11px] leading-tight">
-                <div className="font-bold text-[#0ECB81]">
-                  {m.tier} · INSTANT ON DEPOSIT
-                </div>
-                <div className="text-[#848E9C] mt-0.5">
-                  Instant credit across 56D, 28D, 14D &amp; 7D cycles
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        {/* BEP20 Automatic Level ROI-on-ROI Payout Wallet Card */}
-        <div className="px-3.5 py-3 sm:px-5 sm:py-3.5 bg-[#0B0E11]/80 border-b border-[#2B3139]">
-          <form
-            onSubmit={handleSaveBep20PayoutWallet}
-            className="flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-          >
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div
-                className={`p-2 rounded-xl border shrink-0 ${
-                  currentBep20Wallet
-                    ? 'bg-[#0ECB81]/10 border-[#0ECB81]/35 text-[#0ECB81]'
-                    : 'bg-[#F6465D]/10 border-[#F6465D]/35 text-[#F6465D]'
-                }`}
-              >
-                <Wallet className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-bold text-[#EAECEF]">
-                    Level-Wise Automatic BEP20 USDT Payout Wallet
-                  </span>
-                  {currentBep20Wallet ? (
-                    <span className="px-2 py-0.5 rounded bg-[#0ECB81]/15 text-[#0ECB81] text-[10px] font-bold">
-                      AUTO-PAY ACTIVE
-                    </span>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded bg-[#F6465D]/15 text-[#F6465D] text-[10px] font-bold">
-                      WALLET NOT UPDATED · MANUAL ADMIN PAYMENT
-                    </span>
-                  )}
-                </div>
-                <p className="text-[10px] sm:text-[11px] text-[#848E9C] mt-0.5">
-                  {currentBep20Wallet
-                    ? `Whenever any downline partner activates Smart Yield Returns, your Level 1–12 ROI-on-ROI is automatically sent in USDT (BEP20) to ${currentBep20Wallet}.`
-                    : 'Update your BNB Smart Chain (BEP20) 0x... wallet below to receive automatic Level-Wise ROI-on-ROI payouts. Without a wallet, commissions stay Pending for Admin manual payment.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 lg:min-w-[430px]">
-              <input
-                type="text"
-                value={bep20WalletInput}
-                onChange={(e) => setBep20WalletInput(e.target.value)}
-                placeholder="Enter your 0x... BEP20 (BNB Smart Chain) USDT address"
-                className="flex-1 h-9 px-3 rounded-lg bg-[#181A20] border border-[#2B3139] focus:border-[#F0B90B] text-xs font-mono text-[#EAECEF] outline-none"
-              />
-              <button
-                type="submit"
-                disabled={savingBep20Wallet}
-                className="h-9 px-4 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-60 text-[#0B0E11] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                {savingBep20Wallet ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>Saving...</span>
-                  </>
-                ) : (
-                  <span>{currentBep20Wallet ? 'Update BEP20 Wallet' : 'Save BEP20 Wallet'}</span>
-                )}
-              </button>
-            </div>
-          </form>
         </div>
 
         {/* Quick Level 1–12 Report Selector Strip */}
@@ -2099,12 +1932,6 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
               <h2 className="text-xs sm:text-base font-bold text-[#EAECEF]">
                 3. Rank Achievement Details &amp; Rewards Ledger (Silver → Elite Supreme)
               </h2>
-              <p className="text-[10px] sm:text-xs text-[#848E9C] mt-0.5">
-                Fresh Leg Vol: <strong className="text-[#0ECB81]">{freshVolumes.freshStrongLegUsdt.toLocaleString()} / {freshVolumes.freshWeakerLegUsdt.toLocaleString()} USDT</strong> ·{' '}
-                Consumed: <strong className="text-[#F0B90B]">{freshVolumes.consumedVolumeUsdt.toLocaleString()} USDT</strong> ·{' '}
-                Total Strong/Weak: <strong className="text-[#EAECEF]">{effectiveStrongLegUsdt.toLocaleString()} / {effectiveWeakerLegUsdt.toLocaleString()} USDT</strong> ·{' '}
-                Min Self: <strong className="text-[#EAECEF]">${adminConfig.minSelfInvestmentForRankUsdt} USDT</strong>
-              </p>
             </div>
           </div>
 
@@ -2182,10 +2009,81 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                   </td>
                   <td className="px-2.5 py-2 sm:px-4 sm:py-3 text-right whitespace-nowrap">
                     {row.claimed ? (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg bg-[#0ECB81]/15 text-[#0ECB81] text-[9px] sm:text-[11px] font-bold">
-                        <CheckCircle2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                        CLAIMED
-                      </span>
+                      <div className="inline-flex flex-col items-end gap-1">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg bg-[#0ECB81]/15 text-[#0ECB81] text-[9px] sm:text-[11px] font-bold">
+                          <CheckCircle2 className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                          INSTANT CLAIMED
+                          {row.latestTx?.explorerUrl && (
+                            <a
+                              href={row.latestTx.explorerUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[#F0B90B] hover:underline ml-1 inline-flex items-center gap-0.5"
+                              title="View on BscScan"
+                            >
+                              Tx <ExternalLink className="w-2.5 h-2.5" />
+                            </a>
+                          )}
+                        </span>
+
+                        {row.bonusStatus.hasWeeklyProgram && onClaimRankBonus && (
+                          row.bonusStatus.weeklyCompleted ? (
+                            <span className="text-[9px] sm:text-[10px] font-mono text-[#0ECB81]">
+                              Weekly {row.bonusStatus.weeklyClaimedCount}/{row.bonusStatus.maxWeeks} Done
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={
+                                !hasActiveYieldPlan ||
+                                !row.bonusStatus.canClaimWeekly ||
+                                busyKey === `rank-${row.tier.id}-WEEKLY`
+                              }
+                              onClick={() =>
+                                handleClaimPeriodicBonus(row.tier.id, row.tier.name, 'WEEKLY')
+                              }
+                              className={`px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[9px] sm:text-[10px] font-bold whitespace-nowrap ${
+                                hasActiveYieldPlan && row.bonusStatus.canClaimWeekly
+                                  ? 'bg-[#0ECB81] hover:bg-[#34D399] text-[#0B0E11] cursor-pointer'
+                                  : 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
+                              }`}
+                              title={`Claim Weekly Bonus ($${row.bonusStatus.netWeekly}) from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}`}
+                            >
+                              {busyKey === `rank-${row.tier.id}-WEEKLY`
+                                ? 'Sending...'
+                                : row.bonusStatus.canClaimWeekly
+                                ? `Claim Weekly $${row.bonusStatus.netWeekly} (${row.bonusStatus.weeklyClaimedCount}/${row.bonusStatus.maxWeeks})`
+                                : `Weekly ${row.bonusStatus.weeklyClaimedCount}/${row.bonusStatus.maxWeeks} · ${formatCooldownShort(row.bonusStatus.weeklyRemainingMs)}`}
+                            </button>
+                          )
+                        )}
+
+                        {row.bonusStatus.hasDailyProgram && onClaimRankBonus && (
+                          <button
+                            type="button"
+                            disabled={
+                              !hasActiveYieldPlan ||
+                              !row.bonusStatus.canClaimDaily ||
+                              busyKey === `rank-${row.tier.id}-DAILY`
+                            }
+                            onClick={() =>
+                              handleClaimPeriodicBonus(row.tier.id, row.tier.name, 'DAILY')
+                            }
+                            className={`px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md text-[9px] sm:text-[10px] font-bold whitespace-nowrap ${
+                              hasActiveYieldPlan && row.bonusStatus.canClaimDaily
+                                ? 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] cursor-pointer'
+                                : 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
+                            }`}
+                            title={`Claim Daily Bonus ($${row.bonusStatus.netDaily}) from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}`}
+                          >
+                            {busyKey === `rank-${row.tier.id}-DAILY`
+                              ? 'Sending...'
+                              : row.bonusStatus.canClaimDaily
+                              ? `Claim Daily $${row.bonusStatus.netDaily} (#${row.bonusStatus.dailyClaimedCount + 1})`
+                              : `Daily (#${row.bonusStatus.dailyClaimedCount}) · ${formatCooldownShort(row.bonusStatus.dailyRemainingMs)}`}
+                          </button>
+                        )}
+                      </div>
                     ) : row.qualified ? (
                       <button
                         type="button"
@@ -2193,9 +2091,9 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                         title={
                           !hasActiveYieldPlan
                             ? 'Active Smart Yield Returns investment required to claim Rank Income.'
-                            : undefined
+                            : `Claim Instant Reward from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}`
                         }
-                        onClick={() => handleClaim(row.tier.id)}
+                        onClick={() => handleClaim(row.tier.id, row.tier.name)}
                         className={`px-2 py-1 sm:px-3 sm:py-1.5 rounded-md sm:rounded-lg text-[9px] sm:text-[11px] font-bold ${
                           !hasActiveYieldPlan
                             ? 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
@@ -2205,8 +2103,8 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                         {!hasActiveYieldPlan
                           ? 'Reinvest to Claim'
                           : busyKey === `rank-${row.tier.id}`
-                          ? 'Claiming...'
-                          : 'Claim Instant Reward'}
+                          ? 'Sending...'
+                          : 'Claim Instant'}
                       </button>
                     ) : (
                       <span className="text-[9px] sm:text-[11px] text-[#848E9C]">In Progress</span>
@@ -2310,9 +2208,16 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                   const token = inv.token || 'USDT';
 
                   return (
-                    <tr key={inv.id} className="hover:bg-[#2B3139]/20">
+                    <tr
+                      key={inv.id}
+                      className={
+                        inv.status === 'SETTLED'
+                          ? 'opacity-80 hover:bg-[#2B3139]/25'
+                          : 'hover:bg-[#2B3139]/30'
+                      }
+                    >
                       <td className="px-2.5 py-2 sm:px-4 sm:py-3">
-                        <div className="font-bold text-[#F0B90B]">{inv.contractNumber}</div>
+                        <div className="font-extrabold text-[#EAECEF]">{inv.contractNumber}</div>
                         <div className="font-sans text-[9px] sm:text-[11px] text-[#848E9C]">
                           {formatCycleDurationLabel(inv.cycleDays, 'full')} Yield · {token} · Started {formatDateTime(inv.startedAt)}
                         </div>
@@ -2320,7 +2225,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                       <td className="px-2.5 py-2 sm:px-4 sm:py-3 text-right font-bold text-[#EAECEF] whitespace-nowrap">
                         {inv.principalUsdt.toFixed(2)} {token}
                       </td>
-                      <td className="px-2 py-2 sm:px-3 sm:py-3 text-center font-bold text-[#0ECB81]">
+                      <td className="px-2 py-2 sm:px-3 sm:py-3 text-center font-extrabold text-[#0ECB81]">
                         +{inv.roiPct}%
                       </td>
                       <td className="px-2.5 py-2 sm:px-4 sm:py-3 text-right text-[#EAECEF] whitespace-nowrap">
@@ -2352,8 +2257,8 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                           </div>
                         ) : (
                           <div>
-                            <span className="inline-flex items-center gap-1 text-[10px] sm:text-[11px] text-[#F0B90B] font-bold">
-                              <Clock className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
+                            <span className="inline-flex items-center gap-1 text-[10px] sm:text-[11px] text-[#F0B90B] font-extrabold">
+                              <Clock className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-[#0ECB81]" />
                               {countdown.text}
                             </span>
                             <div className="text-[9px] sm:text-[10px] text-[#848E9C] mt-0.5">
@@ -2364,18 +2269,18 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                       </td>
                       <td className="px-2.5 py-2 sm:px-4 sm:py-3 text-right whitespace-nowrap">
                         {inv.status === 'SETTLED' ? (
-                          <span className="text-[10px] sm:text-[11px] text-[#0ECB81]">Paid to Wallet</span>
+                          <span className="text-[10px] sm:text-[11px] font-bold text-[#0ECB81]">Paid to Wallet</span>
                         ) : countdown.matured && onSettleOrder ? (
                           <button
                             type="button"
                             disabled={busyKey === `settle-${inv.id}`}
                             onClick={() => handleSettle(inv.id, false)}
-                            className="px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg bg-[#0ECB81] text-[#0B0E11] text-[10px] sm:text-[11px] font-bold cursor-pointer"
+                            className="px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg bg-[#0ECB81] hover:bg-[#34D399] text-[#0B0E11] text-[10px] sm:text-[11px] font-bold cursor-pointer"
                           >
                             {busyKey === `settle-${inv.id}` ? 'Settling...' : 'Settle Return'}
                           </button>
                         ) : (
-                          <span className="text-[10px] sm:text-[11px] text-[#848E9C]">Auto-Return Locked</span>
+                          <span className="text-[10px] sm:text-[11px] font-semibold text-[#848E9C]">Auto-Return Locked</span>
                         )}
                       </td>
                     </tr>
@@ -2384,7 +2289,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
               )}
             </tbody>
             {fixedInvestments.length > 0 && (
-              <tfoot className="bg-[#0B0E11] border-t border-[#2B3139] font-mono text-[10px] sm:text-xs">
+              <tfoot className="bg-[#0B0E11]/80 border-t border-[#2B3139] font-mono text-[10px] sm:text-xs">
                 <tr>
                   <td className="px-2.5 py-2 sm:px-4 sm:py-3 font-bold text-[#EAECEF]">
                     Total ({fixedInvestments.length} Cycle{fixedInvestments.length === 1 ? '' : 's'})
@@ -2407,7 +2312,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
                   <td className="px-2.5 py-2 sm:px-4 sm:py-3 text-right font-extrabold text-[#0ECB81]">
                     +{selfStats.totalNetProfit.toFixed(2)} USDT
                   </td>
-                  <td colSpan={2} className="px-2.5 py-2 sm:px-4 sm:py-3 text-right text-[10px] sm:text-[11px] text-[#848E9C]">
+                  <td colSpan={2} className="px-2.5 py-2 sm:px-4 sm:py-3 text-right text-[10px] sm:text-[11px] font-semibold text-[#848E9C]">
                     Auto-returns to initiator wallet
                   </td>
                 </tr>

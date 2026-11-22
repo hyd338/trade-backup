@@ -1,10 +1,12 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
 }
+
+const CLIENT_ERROR_GUARD = Symbol('teClientErrorGuard');
 
 export const isCloudSqlConfigured = (): boolean =>
   Boolean(
@@ -14,6 +16,52 @@ export const isCloudSqlConfigured = (): boolean =>
       process.env.SQL_PASSWORD
   );
 
+const TRANSIENT_PG_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  '57P01',
+  '57P02',
+  '57P03',
+  '08003',
+  '08006',
+]);
+
+export function isTransientPgError(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 5 && cur && typeof cur === 'object'; depth += 1) {
+    const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof rec.code === 'string' && TRANSIENT_PG_CODES.has(rec.code)) {
+      return true;
+    }
+    if (typeof rec.message === 'string') {
+      const msg = rec.message.toLowerCase();
+      if (
+        msg.includes('econnreset') ||
+        msg.includes('connection terminated') ||
+        msg.includes('socket hang up') ||
+        msg.includes('client has encountered a connection error')
+      ) {
+        return true;
+      }
+    }
+    cur = rec.cause;
+  }
+  return false;
+}
+
+function attachClientErrorGuard(client: PoolClient): void {
+  const guarded = client as PoolClient & { [CLIENT_ERROR_GUARD]?: boolean };
+  if (guarded[CLIENT_ERROR_GUARD]) return;
+  guarded[CLIENT_ERROR_GUARD] = true;
+  client.on('error', (err) => {
+    if (!isTransientPgError(err)) {
+      console.error('SQL pool client error:', err?.message || err);
+    }
+  });
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
@@ -22,15 +70,40 @@ export const createPool = () => {
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
       max: 10,
-      connectionTimeoutMillis: 15000,
+      idleTimeoutMillis: 10_000,
+      allowExitOnIdle: true,
+      connectionTimeoutMillis: 15_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+    });
+
+    global._postgresPool.on('connect', (client) => {
+      attachClientErrorGuard(client);
     });
 
     global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+      if (!isTransientPgError(err)) {
+        console.error('Unexpected SQL pool error:', err?.message || err);
+      }
     });
   }
   return global._postgresPool;
 };
+
+export async function withPgRetry<T>(operation: () => Promise<T>, maxRetries = 3): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await operation();
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientPgError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+    }
+  }
+}
 
 const pool = createPool();
 export const db = drizzle(pool, { schema });

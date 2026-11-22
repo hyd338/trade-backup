@@ -46,6 +46,8 @@ import type {
   P2POrder,
   P2PPaymentMethod,
   P2PSide,
+  RankBonusClaimRecord,
+  RankBonusProgressEntry,
   RewardItem,
   SupportCaseAccountSnapshot,
   TimeInForce,
@@ -57,6 +59,7 @@ import type {
 import {
   FIXED_INVESTMENT_PLANS,
   LEVEL_COMMISSION_RULES,
+  RANK_HOT_WALLET_ADDRESS,
   RANK_REWARD_TIERS,
   computeFreshRankLegVolumes,
   computeUnlockedLevels,
@@ -65,6 +68,7 @@ import {
   getCycleUnlockStatus,
   getHighestPreviousInvestmentUsdt,
   getMinRequiredSmartYieldUsdt,
+  getRankPeriodicBonusStatus,
   hasActiveSmartYieldPlan,
   isCycleUnlockedForUser,
   isRankQualified,
@@ -79,14 +83,21 @@ import {
 import { getTicker } from './marketService.ts';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
 import {
+  completePlatformResetInPg,
+  deleteAccountFromPg,
   fetchAllAccountsFromPg,
   getOrCreatePersistentSessionSecretInPg,
   getSystemConfigValueInPg,
+  resetAccountChildLedgersInPg,
   setSystemConfigValueInPg,
   upsertAccountsToPg,
   type StoredAccountRow,
 } from '../src/db/tradeEngineRepo.ts';
-import { listAllSupportCases } from '../src/db/supportCasesRepo.ts';
+import {
+  deleteAllSupportCasesInStore,
+  deleteSupportCasesByUserInStore,
+  listAllSupportCases,
+} from '../src/db/supportCasesRepo.ts';
 import {
   buildOtpAuthUri,
   generateBase32Secret,
@@ -108,7 +119,70 @@ import {
 
 export const SUPER_ADMIN_UID = 'TE-ADMIN-0001';
 export const SUPER_ADMIN_EMAIL = 'superadmin@tradeengine.io';
-export const SUPER_ADMIN_PASSWORD = 'SuperAdmin@2026';
+const ENV_SUPER_ADMIN_PASSWORD =
+  process.env.SUPER_ADMIN_PASSWORD && process.env.SUPER_ADMIN_PASSWORD.trim().length >= 8
+    ? process.env.SUPER_ADMIN_PASSWORD.trim()
+    : null;
+export const SUPER_ADMIN_PASSWORD = ENV_SUPER_ADMIN_PASSWORD || 'SuperAdmin@2026';
+
+function getConfiguredAdminResetKey(): string | null {
+  const raw = process.env.ADMIN_PASSWORD_RESET_KEY?.trim();
+  return raw && raw.length >= 8 ? raw : null;
+}
+
+export function getSuperAdminPasswordControlStatus(): {
+  envPasswordOverrideActive: boolean;
+  resetKeyConfigured: boolean;
+} {
+  return {
+    envPasswordOverrideActive: Boolean(ENV_SUPER_ADMIN_PASSWORD),
+    resetKeyConfigured: Boolean(getConfiguredAdminResetKey()),
+  };
+}
+
+function getConfiguredDataResetKey(): string | null {
+  const raw = process.env.PLATFORM_DATA_RESET_KEY?.trim();
+  return raw && raw.length >= 8 ? raw : null;
+}
+
+export function getPlatformDataResetStatus(): {
+  resetKeyConfigured: boolean;
+  variableName: string;
+} {
+  return {
+    resetKeyConfigured: Boolean(getConfiguredDataResetKey()),
+    variableName: 'PLATFORM_DATA_RESET_KEY',
+  };
+}
+
+function verifyPlatformDataResetKey(
+  providedKey: string,
+  lockKey: string
+): { ok: true } | { error: string } {
+  const lockErr = checkTrackerLockout(authFailureTracker, lockKey);
+  if (lockErr) return { error: lockErr };
+
+  const configuredKey = getConfiguredDataResetKey();
+  if (!configuredKey) {
+    return {
+      error:
+        'PLATFORM_DATA_RESET_KEY is not configured in server Secrets (minimum 8 characters). Add PLATFORM_DATA_RESET_KEY in Secrets first.',
+    };
+  }
+  const cleanProvided = String(providedKey ?? '').trim();
+  if (!cleanProvided || cleanProvided.length > 256) {
+    recordTrackerFailure(authFailureTracker, lockKey, 5);
+    return { error: 'Invalid PLATFORM_DATA_RESET_KEY.' };
+  }
+  const a = crypto.createHash('sha256').update(cleanProvided).digest();
+  const b = crypto.createHash('sha256').update(configuredKey).digest();
+  if (!crypto.timingSafeEqual(a, b)) {
+    recordTrackerFailure(authFailureTracker, lockKey, 5);
+    return { error: 'Invalid PLATFORM_DATA_RESET_KEY.' };
+  }
+  clearTrackerFailures(authFailureTracker, lockKey);
+  return { ok: true };
+}
 
 interface InternalKycSecurityState {
   totpSecret?: string;
@@ -139,12 +213,99 @@ const DB_BACKUP_PATH = path.join(DATA_DIR, 'trade_engine_db.backup.json');
 const SESSION_SECRET_PATH = path.join(DATA_DIR, '.session_secret');
 const BSC_CONFIG_PATH = path.join(DATA_DIR, 'bsc_treasury_config.json');
 const BSC_CONFIG_DB_KEY = 'bsc_treasury_config';
+const SECURITY_FEATURE_CONFIG_PATH = path.join(DATA_DIR, 'security_feature_config.json');
+const GOOGLE_AUTH_CONFIG_DB_KEY = 'google_authenticator_enabled';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 let cachedBscTreasuryConfig: BscTreasuryConfig | null = null;
+let cachedGoogleAuthenticatorEnabled: boolean | null = null;
+let googleAuthConfigLoadedAt = 0;
 const inFlightPayoutOrderIds = new Set<string>();
 const inFlightLevelPayoutIds = new Set<string>();
 const lastFailedLevelPayoutAt = new Map<string, number>();
+
+// Concurrency & anti-abuse security primitives
+const inFlightTxHashes = new Set<string>();
+const userMutationQueues = new Map<string, Promise<void>>();
+const botExecutionCooldowns = new Map<string, number>();
+const BOT_EXECUTION_COOLDOWN_MS = 14_000;
+
+async function withUserLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const key = userId || '__global__';
+  const prev = userMutationQueues.get(key) || Promise.resolve();
+  let releaseCurrent!: () => void;
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = prev.catch(() => undefined).then(() => current);
+  userMutationQueues.set(key, chained);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent();
+    if (userMutationQueues.get(key) === chained) {
+      userMutationQueues.delete(key);
+    }
+  }
+}
+
+interface FailureWindowRecord {
+  count: number;
+  firstAttemptAt: number;
+  lockedUntil: number;
+}
+
+const authFailureTracker = new Map<string, FailureWindowRecord>();
+const totpFailureTracker = new Map<string, FailureWindowRecord>();
+
+function checkTrackerLockout(
+  tracker: Map<string, FailureWindowRecord>,
+  key: string
+): string | null {
+  const rec = tracker.get(key);
+  if (!rec) return null;
+  const now = Date.now();
+  if (rec.lockedUntil > now) {
+    const mins = Math.max(1, Math.ceil((rec.lockedUntil - now) / 60_000));
+    return `Too many failed verification attempts. Security lock active for ${mins} minute(s).`;
+  }
+  if (now - rec.firstAttemptAt > 10 * 60_000) {
+    tracker.delete(key);
+  }
+  return null;
+}
+
+function recordTrackerFailure(
+  tracker: Map<string, FailureWindowRecord>,
+  key: string,
+  maxAttempts: number,
+  lockDurationMs = 10 * 60_000
+): void {
+  const now = Date.now();
+  const prev = tracker.get(key);
+  if (!prev || now - prev.firstAttemptAt > lockDurationMs) {
+    tracker.set(key, { count: 1, firstAttemptAt: now, lockedUntil: 0 });
+  } else {
+    const nextCount = prev.count + 1;
+    tracker.set(key, {
+      count: nextCount,
+      firstAttemptAt: prev.firstAttemptAt,
+      lockedUntil: nextCount >= maxAttempts ? now + lockDurationMs : 0,
+    });
+  }
+  if (tracker.size > 4000) {
+    for (const [k, v] of tracker.entries()) {
+      if (now - v.firstAttemptAt > lockDurationMs && v.lockedUntil <= now) {
+        tracker.delete(k);
+      }
+    }
+  }
+}
+
+function clearTrackerFailures(tracker: Map<string, FailureWindowRecord>, key: string): void {
+  tracker.delete(key);
+}
 
 function resolveMemberRealBep20Wallet(state: TradingState): string {
   return (
@@ -170,16 +331,26 @@ async function ensureBscTreasuryConfigLoaded(): Promise<BscTreasuryConfig> {
       const network: BscNetworkMode =
         parsed.network === 'BSC_TESTNET' ? 'BSC_TESTNET' : 'BSC_MAINNET';
       const signer = getHotWalletSignerInfo();
+      const parsedCompanyAddr = normalizeEvmAddress(parsed.companyDepositAddress);
+      const companyDepositAddress = parsedCompanyAddr || fallback.companyDepositAddress;
+      const enabled = parsedCompanyAddr
+        ? typeof parsed.enabled === 'boolean'
+          ? parsed.enabled
+          : true
+        : fallback.enabled;
       cachedBscTreasuryConfig = {
         ...fallback,
         ...parsed,
+        enabled,
         network,
         usdtContractAddress:
           normalizeEvmAddress(parsed.usdtContractAddress) ||
           (network === 'BSC_TESTNET' ? BSC_TESTNET_USDT_CONTRACT : BSC_MAINNET_USDT_CONTRACT),
-        companyDepositAddress: normalizeEvmAddress(parsed.companyDepositAddress),
+        companyDepositAddress,
         hotWalletAddress:
-          normalizeEvmAddress(parsed.hotWalletAddress) || signer.signerAddress || '',
+          normalizeEvmAddress(parsed.hotWalletAddress) ||
+          signer.signerAddress ||
+          fallback.hotWalletAddress,
         minConfirmations: Math.max(1, Math.min(30, Number(parsed.minConfirmations) || 3)),
         usdtDecimals: Number(parsed.usdtDecimals) || 18,
       };
@@ -208,6 +379,63 @@ async function saveBscTreasuryConfig(config: BscTreasuryConfig): Promise<void> {
 
 function getCurrentBscTreasuryConfigSync(): BscTreasuryConfig {
   return cachedBscTreasuryConfig || getDefaultBscTreasuryConfig();
+}
+
+async function ensureGoogleAuthenticatorConfigLoaded(forceRefresh = false): Promise<boolean> {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedGoogleAuthenticatorEnabled !== null &&
+    now - googleAuthConfigLoadedAt < 60_000
+  ) {
+    return cachedGoogleAuthenticatorEnabled;
+  }
+  try {
+    let rawJson: string | null = null;
+    if (isCloudSqlConfigured()) {
+      rawJson = await getSystemConfigValueInPg(GOOGLE_AUTH_CONFIG_DB_KEY);
+    } else if (fs.existsSync(SECURITY_FEATURE_CONFIG_PATH)) {
+      rawJson = fs.readFileSync(SECURITY_FEATURE_CONFIG_PATH, 'utf8');
+    }
+    if (rawJson) {
+      const parsed = JSON.parse(rawJson) as { googleAuthenticatorEnabled?: unknown };
+      cachedGoogleAuthenticatorEnabled = parsed?.googleAuthenticatorEnabled === true;
+      googleAuthConfigLoadedAt = now;
+      return cachedGoogleAuthenticatorEnabled;
+    }
+  } catch (err) {
+    console.error('Failed to load Google Authenticator feature config, defaulting to disabled:', err);
+  }
+  cachedGoogleAuthenticatorEnabled = false;
+  googleAuthConfigLoadedAt = now;
+  return false;
+}
+
+async function saveGoogleAuthenticatorConfig(
+  enabled: boolean,
+  updatedByUid: string
+): Promise<boolean> {
+  const nextEnabled = Boolean(enabled);
+  const serialized = JSON.stringify({
+    googleAuthenticatorEnabled: nextEnabled,
+    updatedAt: new Date().toISOString(),
+    updatedByUid,
+  });
+  if (isCloudSqlConfigured()) {
+    await setSystemConfigValueInPg(GOOGLE_AUTH_CONFIG_DB_KEY, serialized);
+  } else {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(SECURITY_FEATURE_CONFIG_PATH, serialized, 'utf8');
+  }
+  cachedGoogleAuthenticatorEnabled = nextEnabled;
+  googleAuthConfigLoadedAt = Date.now();
+  return nextEnabled;
+}
+
+function getCurrentGoogleAuthenticatorEnabledSync(): boolean {
+  return cachedGoogleAuthenticatorEnabled === true;
 }
 
 function loadOrGenerateLocalSessionSecret(): string {
@@ -304,6 +532,7 @@ function hashPassword(password: string, salt?: string): { hash: string; salt: st
 }
 
 function verifyPassword(password: string, hash: string, salt: string): boolean {
+  if (!password || typeof password !== 'string' || password.length > 128) return false;
   const derived = crypto.scryptSync(password, salt, 64);
   const target = Buffer.from(hash, 'hex');
   if (derived.length !== target.length) return false;
@@ -403,7 +632,7 @@ export async function verifySessionToken(token: string | undefined): Promise<str
 }
 
 function generateOrderNumber(prefix = 'ORD'): string {
-  return `${prefix}-${Math.floor(10000000 + Math.random() * 89999999)}`;
+  return `${prefix}-${crypto.randomInt(10000000, 100000000)}`;
 }
 
 function deterministicHash(seed: string, length: number, alphabet: string): string {
@@ -931,6 +1160,12 @@ function hydrateUserState(state: TradingState): TradingState {
     if (typeof state.networkStats.settledWithdrawablePoolUsdt !== 'number') {
       state.networkStats.settledWithdrawablePoolUsdt = 0;
     }
+    if (!state.networkStats.rankBonusProgress || typeof state.networkStats.rankBonusProgress !== 'object') {
+      state.networkStats.rankBonusProgress = {};
+    }
+    if (!Array.isArray(state.networkStats.rankBonusClaims)) {
+      state.networkStats.rankBonusClaims = [];
+    }
   }
   const internalState = state as InternalTradingState;
   if (!state.kyc.selfCryptoNetwork) {
@@ -939,6 +1174,7 @@ function hydrateUserState(state: TradingState): TradingState {
   state.kyc.authenticatorEnabled = Boolean(
     internalState.kycSecurity?.totpEnabled && internalState.kycSecurity?.totpSecret
   );
+  state.googleAuthenticatorEnabled = getCurrentGoogleAuthenticatorEnabledSync();
   if (!Array.isArray(state.fixedInvestments)) {
     state.fixedInvestments = [];
   }
@@ -1014,31 +1250,36 @@ function seedCoreAccountsIfMissing(db: DatabaseSchema): boolean {
       id: adminId,
       passwordHash: hash,
       passwordSalt: salt,
-      adminVisiblePassword: SUPER_ADMIN_PASSWORD,
       state: adminState,
     };
     db.usersByEmail[SUPER_ADMIN_EMAIL] = existingAdmin;
     db.emailById[adminId] = SUPER_ADMIN_EMAIL;
     changed = true;
   } else {
-    const adminPassMatches =
-      verifiedAdminPasswordHash === existingAdmin.passwordHash ||
-      verifyPassword(SUPER_ADMIN_PASSWORD, existingAdmin.passwordHash, existingAdmin.passwordSalt);
-    if (adminPassMatches) {
-      verifiedAdminPasswordHash = existingAdmin.passwordHash;
+    if (ENV_SUPER_ADMIN_PASSWORD) {
+      const adminPassMatches =
+        verifiedAdminPasswordHash === existingAdmin.passwordHash ||
+        verifyPassword(ENV_SUPER_ADMIN_PASSWORD, existingAdmin.passwordHash, existingAdmin.passwordSalt);
+      if (adminPassMatches) {
+        verifiedAdminPasswordHash = existingAdmin.passwordHash;
+      } else {
+        const { hash, salt } = hashPassword(ENV_SUPER_ADMIN_PASSWORD);
+        existingAdmin.passwordHash = hash;
+        existingAdmin.passwordSalt = salt;
+        verifiedAdminPasswordHash = hash;
+        changed = true;
+      }
+    }
+    if (existingAdmin.adminVisiblePassword !== undefined) {
+      delete existingAdmin.adminVisiblePassword;
+      changed = true;
     }
     if (
-      !adminPassMatches ||
       existingAdmin.state.user.role !== 'SUPER_ADMIN' ||
       existingAdmin.state.user.tradeEngineUid !== SUPER_ADMIN_UID ||
       !existingAdmin.state.user.fullMobile ||
-      !existingAdmin.adminVisiblePassword
+      db.emailById[existingAdmin.id] !== SUPER_ADMIN_EMAIL
     ) {
-      const { hash, salt } = hashPassword(SUPER_ADMIN_PASSWORD);
-      existingAdmin.passwordHash = hash;
-      existingAdmin.passwordSalt = salt;
-      existingAdmin.adminVisiblePassword = SUPER_ADMIN_PASSWORD;
-      verifiedAdminPasswordHash = hash;
       existingAdmin.state.user.role = 'SUPER_ADMIN';
       existingAdmin.state.user.tradeEngineUid = SUPER_ADMIN_UID;
       existingAdmin.state.user.countryCode = existingAdmin.state.user.countryCode || '+1';
@@ -1104,9 +1345,10 @@ function tryReadDatabaseFile(filePath: string): DatabaseSchema | null {
 }
 
 const baselineSnapshots = new WeakMap<DatabaseSchema, Map<string, string>>();
-const PG_CACHE_TTL_MS = 20_000;
+const PG_CACHE_TTL_MS = 60_000;
 let pgDbCache: DatabaseSchema | null = null;
 let pgDbCacheLoadedAt = 0;
+let pgDbCacheSignature = '';
 let pgDbLoadPromise: Promise<DatabaseSchema> | null = null;
 let verifiedAdminPasswordHash: string | null = null;
 
@@ -1164,6 +1406,10 @@ function bumpStoreRevision(affectedUserIds: string[], reason = 'mutation'): void
 }
 
 async function ensureDbLoaded(forceRefresh = false): Promise<DatabaseSchema> {
+  await Promise.all([
+    ensureBscTreasuryConfigLoaded(),
+    ensureGoogleAuthenticatorConfigLoaded(forceRefresh),
+  ]);
   if (isCloudSqlConfigured()) {
     const now = Date.now();
     if (!forceRefresh && pgDbCache && now - pgDbCacheLoadedAt < PG_CACHE_TTL_MS) {
@@ -1215,7 +1461,17 @@ async function ensureDbLoaded(forceRefresh = false): Promise<DatabaseSchema> {
       if (hasUnsavedChanges) {
         await persistDb(db);
       }
+      const nextSignature = Object.values(db.usersByEmail)
+        .map((r) => `${r.id}:${r.state.user.tradeEngineUid}:${r.state.walletTransactions.length}:${r.state.fixedInvestments.length}:${r.state.orders.length}:${r.state.user.kycStatus}`)
+        .sort()
+        .join('|');
+      if (pgDbCache && nextSignature !== pgDbCacheSignature) {
+        storeRevision += 1;
+        adminSnapshotMemo.clear();
+        memberTreeMemo.clear();
+      }
       pgDbCache = db;
+      pgDbCacheSignature = nextSignature;
       pgDbCacheLoadedAt = Date.now();
       return db;
     })();
@@ -1261,32 +1517,59 @@ async function ensureDbLoaded(forceRefresh = false): Promise<DatabaseSchema> {
 }
 
 export async function warmStoreCache(): Promise<void> {
-  await Promise.all([getSessionSecret(), ensureBscTreasuryConfigLoaded(), ensureDbLoaded()]);
+  await Promise.all([
+    getSessionSecret(),
+    ensureBscTreasuryConfigLoaded(),
+    ensureGoogleAuthenticatorConfigLoaded(true),
+  ]);
+  await ensureDbLoaded();
 }
 
-async function persistDb(targetDb?: DatabaseSchema): Promise<void> {
+async function persistDb(targetDb?: DatabaseSchema, dirtyUserIds?: string[]): Promise<void> {
   if (isCloudSqlConfigured()) {
     const db = targetDb;
     if (!db) return;
     const baseline = baselineSnapshots.get(db) || new Map<string, string>();
     const dirty: StoredAccountRow[] = [];
-    for (const rec of Object.values(db.usersByEmail)) {
-      const currentSnap = JSON.stringify(rec);
-      if (baseline.get(rec.id) !== currentSnap) {
-        dirty.push({
-          id: rec.id,
-          firebaseUid: rec.firebaseUid,
-          passwordHash: rec.passwordHash,
-          passwordSalt: rec.passwordSalt,
-          adminVisiblePassword: rec.adminVisiblePassword,
-          state: rec.state,
-        });
+    if (Array.isArray(dirtyUserIds) && dirtyUserIds.length > 0) {
+      const targetSet = new Set(dirtyUserIds);
+      for (const uid of targetSet) {
+        const email = db.emailById[uid];
+        const rec = email ? db.usersByEmail[email] : undefined;
+        if (!rec) continue;
+        const currentSnap = JSON.stringify(rec);
+        if (baseline.get(rec.id) !== currentSnap) {
+          dirty.push({
+            id: rec.id,
+            firebaseUid: rec.firebaseUid,
+            passwordHash: rec.passwordHash,
+            passwordSalt: rec.passwordSalt,
+            adminVisiblePassword: rec.adminVisiblePassword,
+            state: rec.state,
+          });
+        }
+      }
+    } else {
+      for (const rec of Object.values(db.usersByEmail)) {
+        const currentSnap = JSON.stringify(rec);
+        if (baseline.get(rec.id) !== currentSnap) {
+          dirty.push({
+            id: rec.id,
+            firebaseUid: rec.firebaseUid,
+            passwordHash: rec.passwordHash,
+            passwordSalt: rec.passwordSalt,
+            adminVisiblePassword: rec.adminVisiblePassword,
+            state: rec.state,
+          });
+        }
       }
     }
     if (dirty.length > 0) {
       await upsertAccountsToPg(dirty);
       for (const rec of dirty) {
-        baseline.set(rec.id, JSON.stringify(rec));
+        const storedEmail = db.emailById[rec.id];
+        const fullRec = storedEmail ? db.usersByEmail[storedEmail] : undefined;
+        baseline.set(rec.id, JSON.stringify(fullRec || rec));
       }
       baselineSnapshots.set(db, baseline);
       bumpStoreRevision(
@@ -1324,7 +1607,7 @@ function generateUniqueTradeEngineUid(db: DatabaseSchema): string {
   const existing = new Set(Object.values(db.usersByEmail).map((u) => u.state.user.tradeEngineUid));
   let candidate = '';
   do {
-    candidate = `TE-${Math.floor(10000000 + Math.random() * 89999999)}`;
+    candidate = `TE-${crypto.randomInt(10000000, 100000000)}`;
   } while (existing.has(candidate));
   return candidate;
 }
@@ -1351,6 +1634,38 @@ function findSponsorByReferralInput(db: DatabaseSchema, rawCode?: string): Store
   return null;
 }
 
+function canonicalizeEmail(rawEmail: string): string {
+  const clean = rawEmail.trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  let local = clean.slice(0, atIdx);
+  let domain = clean.slice(atIdx + 1);
+  const plusIdx = local.indexOf('+');
+  if (plusIdx > 0) {
+    local = local.slice(0, plusIdx);
+  }
+  if (domain === 'googlemail.com') {
+    domain = 'gmail.com';
+  }
+  if (domain === 'gmail.com') {
+    local = local.replace(/\./g, '');
+  }
+  return `${local}@${domain}`;
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  let cur: unknown = err;
+  for (let depth = 0; depth < 6 && cur && typeof cur === 'object'; depth += 1) {
+    const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    if (rec.code === '23505') return true;
+    if (typeof rec.message === 'string' && rec.message.toLowerCase().includes('duplicate key value')) {
+      return true;
+    }
+    cur = rec.cause;
+  }
+  return false;
+}
+
 function normalizePhoneInput(rawCountryCode?: string, rawMobile?: string): {
   countryCode: string;
   mobileNumber: string;
@@ -1358,7 +1673,16 @@ function normalizePhoneInput(rawCountryCode?: string, rawMobile?: string): {
 } | null {
   const ccDigits = (rawCountryCode || '+1').replace(/\D/g, '');
   const countryCode = ccDigits ? `+${ccDigits.slice(0, 4)}` : '+1';
-  const mobileNumber = (rawMobile || '').replace(/\D/g, '');
+  let mobileNumber = (rawMobile || '').replace(/\D/g, '').replace(/^0+/, '');
+  // If user pasted the selected country code directly into the mobile box (e.g. 919876543210 with +91), strip the duplicate prefix
+  if (
+    ccDigits &&
+    mobileNumber.length > 10 &&
+    mobileNumber.startsWith(ccDigits) &&
+    mobileNumber.length - ccDigits.length >= 7
+  ) {
+    mobileNumber = mobileNumber.slice(ccDigits.length).replace(/^0+/, '');
+  }
   if (!mobileNumber || mobileNumber.length < 6 || mobileNumber.length > 15) {
     return null;
   }
@@ -1367,6 +1691,36 @@ function normalizePhoneInput(rawCountryCode?: string, rawMobile?: string): {
     mobileNumber,
     fullMobile: `${countryCode}${mobileNumber}`,
   };
+}
+
+function findExistingAccountByEmail(db: DatabaseSchema, rawEmail: string): StoredUserRecord | undefined {
+  const cleanEmail = rawEmail.trim().toLowerCase();
+  if (!cleanEmail) return undefined;
+  if (db.usersByEmail[cleanEmail]) return db.usersByEmail[cleanEmail];
+  const canonicalTarget = canonicalizeEmail(cleanEmail);
+  return Object.values(db.usersByEmail).find(
+    (u) => canonicalizeEmail(u.state.user.email) === canonicalTarget
+  );
+}
+
+function findExistingAccountByPhone(
+  db: DatabaseSchema,
+  normalizedPhone: { countryCode: string; mobileNumber: string; fullMobile: string }
+): StoredUserRecord | undefined {
+  const newLocal = normalizedPhone.mobileNumber.replace(/\D/g, '').replace(/^0+/, '');
+  const newFull = normalizedPhone.fullMobile.replace(/\D/g, '');
+  if (!newLocal) return undefined;
+
+  return Object.values(db.usersByEmail).find((u) => {
+    const uFull = (u.state.user.fullMobile || '').replace(/\D/g, '');
+    const uLocal = (u.state.user.mobileNumber || '').replace(/\D/g, '').replace(/^0+/, '');
+    if (!uFull && !uLocal) return false;
+    if (uFull && uFull === newFull) return true;
+    if (uLocal && uLocal === newLocal) return true;
+    if (uLocal && uLocal === newFull) return true;
+    if (uFull && uFull === newLocal) return true;
+    return false;
+  });
 }
 
 function findRecordByPhoneIdentifier(
@@ -1392,9 +1746,11 @@ function findRecordByPhoneIdentifier(
   if (fullDigitsMatch) return fullDigitsMatch;
 
   // 3. Fallback to bare mobileNumber digits (e.g. 9876543210)
-  return all.find(
-    (u) => u.state.user.mobileNumber?.replace(/\D/g, '') === digitsOnly
-  );
+  const strippedDigits = digitsOnly.replace(/^0+/, '');
+  return all.find((u) => {
+    const uLocal = (u.state.user.mobileNumber || '').replace(/\D/g, '').replace(/^0+/, '');
+    return uLocal && (uLocal === digitsOnly || uLocal === strippedDigits);
+  });
 }
 
 export async function registerPublicUser(params: {
@@ -1406,7 +1762,7 @@ export async function registerPublicUser(params: {
   confirmPassword?: string;
   referralCode?: string;
 }): Promise<{ user: UserProfile; token: string; state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
+  await ensureBscTreasuryConfigLoaded();
   const cleanEmail = params.email.trim().toLowerCase();
   const cleanName = params.fullName.trim();
 
@@ -1420,106 +1776,128 @@ export async function registerPublicUser(params: {
   if (!normalizedPhone) {
     return { error: 'Please enter a valid mobile number (6 to 15 digits) with country code.' };
   }
-  if (!params.password || params.password.length < 6) {
-    return { error: 'Password must be at least 6 characters.' };
+  if (!params.password || params.password.length < 6 || params.password.length > 128) {
+    return { error: 'Password must be between 6 and 128 characters.' };
   }
   if (params.confirmPassword !== undefined && params.confirmPassword !== params.password) {
     return { error: 'Password and Confirm Password do not match.' };
   }
-  if (db.usersByEmail[cleanEmail]) {
-    return { error: 'An account with this email already exists. Please sign in.' };
-  }
-  const existingPhone = Object.values(db.usersByEmail).find(
-    (u) => u.state.user.fullMobile === normalizedPhone.fullMobile
-  );
-  if (existingPhone) {
-    return { error: 'An account with this mobile number already exists. Please sign in.' };
-  }
 
-  const sponsor = findSponsorByReferralInput(db, params.referralCode);
-  if (params.referralCode && params.referralCode.trim() && !sponsor) {
-    return { error: 'Referral UID not found. Please check the Referral UID or leave blank.' };
-  }
+  return withUserLock('__account_registry__', async () => {
+    const db = await ensureDbLoaded();
 
-  const adminSponsor =
-    db.usersByEmail[SUPER_ADMIN_EMAIL] ||
-    Object.values(db.usersByEmail).find(
-      (u) => u.state.user.tradeEngineUid === SUPER_ADMIN_UID || u.state.user.role === 'SUPER_ADMIN'
-    );
-  const resolvedSponsor = sponsor || adminSponsor;
-
-  const userId = `usr-${crypto.randomUUID()}`;
-  const tradeEngineUid = generateUniqueTradeEngineUid(db);
-  const referralCode = tradeEngineUid;
-  const { hash, salt } = hashPassword(params.password);
-
-  const user: UserProfile = {
-    id: userId,
-    tradeEngineUid,
-    fullName: cleanName,
-    email: cleanEmail,
-    countryCode: normalizedPhone.countryCode,
-    mobileNumber: normalizedPhone.mobileNumber,
-    fullMobile: normalizedPhone.fullMobile,
-    referralCode,
-    referredByUid: resolvedSponsor?.state.user.tradeEngineUid,
-    referredByUserId: resolvedSponsor?.id,
-    role: 'USER',
-    kycStatus: 'UNVERIFIED',
-    kycTier: 0,
-    createdAt: new Date().toISOString(),
-  };
-
-  db.usersByEmail[cleanEmail] = {
-    id: userId,
-    passwordHash: hash,
-    passwordSalt: salt,
-    adminVisiblePassword: params.password,
-    state: createInitialUserState(user),
-  };
-  db.emailById[userId] = cleanEmail;
-
-  if (resolvedSponsor) {
-    resolvedSponsor.state.invitedCount = (resolvedSponsor.state.invitedCount || 0) + 1;
-    resolvedSponsor.state.networkStats.directReferrals =
-      (resolvedSponsor.state.networkStats.directReferrals || 0) + 1;
-  }
-
-  // Reward sponsor promotion when user joins via explicit Referral UID / Referral Link
-  if (sponsor) {
-    const promoBonusUsdt = 10;
-    const sponsorUsdt = sponsor.state.wallets.find((w) => w.asset === 'USDT');
-    if (sponsorUsdt) {
-      sponsorUsdt.free = Number((sponsorUsdt.free + promoBonusUsdt).toFixed(4));
+    if (findExistingAccountByEmail(db, cleanEmail)) {
+      return {
+        error:
+          'Only one Trade Engine account is permitted per email ID. An account with this email already exists — please sign in.',
+      };
     }
-    sponsor.state.referralEarningsUsd = Number(
-      ((sponsor.state.referralEarningsUsd || 0) + promoBonusUsdt).toFixed(2)
-    );
-    sponsor.state.walletTransactions.unshift({
-      id: `wtx-${crypto.randomUUID()}`,
-      txNumber: generateOrderNumber('REF'),
-      action: 'DEPOSIT',
-      gateway: 'REFERRAL_PROMO',
-      asset: 'USDT',
-      networkOrMethod: `Referral UID Promotion (${tradeEngineUid})`,
-      amount: promoBonusUsdt,
-      fee: 0,
-      netAmount: promoBonusUsdt,
-      destinationAddress: sponsor.state.user.tradeEngineUid,
-      txHashOrRef: tradeEngineUid,
-      status: 'COMPLETED',
+    if (findExistingAccountByPhone(db, normalizedPhone)) {
+      return {
+        error:
+          'Only one Trade Engine account is permitted per mobile number. An account with this mobile number already exists — please sign in.',
+      };
+    }
+
+    const sponsor = findSponsorByReferralInput(db, params.referralCode);
+    if (params.referralCode && params.referralCode.trim() && !sponsor) {
+      return { error: 'Referral UID not found. Please check the Referral UID or leave blank.' };
+    }
+
+    const adminSponsor =
+      db.usersByEmail[SUPER_ADMIN_EMAIL] ||
+      Object.values(db.usersByEmail).find(
+        (u) => u.state.user.tradeEngineUid === SUPER_ADMIN_UID || u.state.user.role === 'SUPER_ADMIN'
+      );
+    const resolvedSponsor = sponsor || adminSponsor;
+
+    const userId = `usr-${crypto.randomUUID()}`;
+    const tradeEngineUid = generateUniqueTradeEngineUid(db);
+    const referralCode = tradeEngineUid;
+    const { hash, salt } = hashPassword(params.password);
+
+    const user: UserProfile = {
+      id: userId,
+      tradeEngineUid,
+      fullName: cleanName,
+      email: cleanEmail,
+      countryCode: normalizedPhone.countryCode,
+      mobileNumber: normalizedPhone.mobileNumber,
+      fullMobile: normalizedPhone.fullMobile,
+      referralCode,
+      referredByUid: resolvedSponsor?.state.user.tradeEngineUid,
+      referredByUserId: resolvedSponsor?.id,
+      role: 'USER',
+      kycStatus: 'UNVERIFIED',
+      kycTier: 0,
       createdAt: new Date().toISOString(),
-    });
-  }
+    };
 
-  const createdRecord = db.usersByEmail[cleanEmail];
-  await persistDb(db);
+    db.usersByEmail[cleanEmail] = {
+      id: userId,
+      passwordHash: hash,
+      passwordSalt: salt,
+      adminVisiblePassword: params.password,
+      state: hydrateUserState(createInitialUserState(user)),
+    };
+    db.emailById[userId] = cleanEmail;
 
-  return {
-    user,
-    token: await createSessionToken(userId, hash),
-    state: createdRecord.state,
-  };
+    if (resolvedSponsor) {
+      resolvedSponsor.state.invitedCount = (resolvedSponsor.state.invitedCount || 0) + 1;
+      resolvedSponsor.state.networkStats.directReferrals =
+        (resolvedSponsor.state.networkStats.directReferrals || 0) + 1;
+    }
+
+    // Reward sponsor promotion when user joins via explicit Referral UID / Referral Link
+    if (sponsor) {
+      const promoBonusUsdt = 10;
+      const sponsorUsdt = sponsor.state.wallets.find((w) => w.asset === 'USDT');
+      if (sponsorUsdt) {
+        sponsorUsdt.free = Number((sponsorUsdt.free + promoBonusUsdt).toFixed(4));
+      }
+      sponsor.state.referralEarningsUsd = Number(
+        ((sponsor.state.referralEarningsUsd || 0) + promoBonusUsdt).toFixed(2)
+      );
+      sponsor.state.walletTransactions.unshift({
+        id: `wtx-${crypto.randomUUID()}`,
+        txNumber: generateOrderNumber('REF'),
+        action: 'DEPOSIT',
+        gateway: 'REFERRAL_PROMO',
+        asset: 'USDT',
+        networkOrMethod: `Referral UID Promotion (${tradeEngineUid})`,
+        amount: promoBonusUsdt,
+        fee: 0,
+        netAmount: promoBonusUsdt,
+        destinationAddress: sponsor.state.user.tradeEngineUid,
+        txHashOrRef: tradeEngineUid,
+        status: 'COMPLETED',
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const createdRecord = db.usersByEmail[cleanEmail];
+    const dirtyIds = resolvedSponsor ? [userId, resolvedSponsor.id] : [userId];
+    try {
+      await persistDb(db, dirtyIds);
+    } catch (err) {
+      delete db.usersByEmail[cleanEmail];
+      delete db.emailById[userId];
+      pgDbCache = null;
+      if (isPgUniqueViolation(err)) {
+        return {
+          error:
+            'Only one account is permitted per email ID and mobile number. This email or mobile number is already registered.',
+        };
+      }
+      throw err;
+    }
+
+    return {
+      user,
+      token: await createSessionToken(userId, hash),
+      state: createdRecord.state,
+    };
+  });
 }
 
 export async function authenticateWithFirebaseUser(params: {
@@ -1528,101 +1906,129 @@ export async function authenticateWithFirebaseUser(params: {
   displayName?: string;
   referralCode?: string;
 }): Promise<{ user: UserProfile; token: string; state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
+  await ensureBscTreasuryConfigLoaded();
   const cleanEmail = params.email.trim().toLowerCase();
   if (!cleanEmail) {
     return { error: 'Google account email is required to link your Trade Engine UID.' };
   }
 
-  let record =
-    Object.values(db.usersByEmail).find((r) => r.firebaseUid === params.firebaseUid) ||
-    db.usersByEmail[cleanEmail];
+  return withUserLock('__account_registry__', async () => {
+    const activeDb = await ensureDbLoaded();
+    const record =
+      Object.values(activeDb.usersByEmail).find((r) => r.firebaseUid === params.firebaseUid) ||
+      findExistingAccountByEmail(activeDb, cleanEmail);
 
-  if (record) {
-    let changed = false;
-    if (!record.firebaseUid) {
-      record.firebaseUid = params.firebaseUid;
-      changed = true;
+    if (record) {
+      let changed = false;
+      if (!record.firebaseUid) {
+        record.firebaseUid = params.firebaseUid;
+        changed = true;
+      }
+      record.state = hydrateUserState(record.state);
+      const ordersSynced = syncCycleTradingOrdersForUser(record.state, Date.now());
+      const token = await createSessionToken(record.id, record.passwordHash);
+      if (changed || ordersSynced) {
+        setImmediate(() => {
+          persistDb(activeDb, [record.id]).catch(() => undefined);
+        });
+      }
+      return {
+        user: record.state.user,
+        token,
+        state: record.state,
+      };
     }
-    record.state = hydrateUserState(record.state);
-    const ordersSynced = syncCycleTradingOrdersForUser(record.state, Date.now());
-    const autoChanged = autoSettleMaturedCycles(db);
-    const metricsChanged = syncAllNetworkMetrics(db);
-    if (changed || ordersSynced || autoChanged || metricsChanged) {
-      await persistDb(db);
-    }
-    return {
-      user: record.state.user,
-      token: await createSessionToken(record.id, record.passwordHash),
-      state: record.state,
+
+    const sponsor = findSponsorByReferralInput(activeDb, params.referralCode);
+    const adminSponsor =
+      activeDb.usersByEmail[SUPER_ADMIN_EMAIL] ||
+      Object.values(activeDb.usersByEmail).find(
+        (u) => u.state.user.tradeEngineUid === SUPER_ADMIN_UID || u.state.user.role === 'SUPER_ADMIN'
+      );
+    const resolvedSponsor = sponsor || adminSponsor;
+
+    const userId = `usr-${crypto.randomUUID()}`;
+    const tradeEngineUid = generateUniqueTradeEngineUid(activeDb);
+    const cleanName = (params.displayName || cleanEmail.split('@')[0] || 'Trade Engine Member').trim();
+    const generatedPass = `GAuth@${crypto.randomBytes(6).toString('hex')}`;
+    const { hash, salt } = hashPassword(generatedPass);
+
+    const user: UserProfile = {
+      id: userId,
+      tradeEngineUid,
+      fullName: cleanName,
+      email: cleanEmail,
+      countryCode: '+1',
+      mobileNumber: '',
+      fullMobile: '',
+      referralCode: tradeEngineUid,
+      referredByUid: resolvedSponsor?.state.user.tradeEngineUid,
+      referredByUserId: resolvedSponsor?.id,
+      role: 'USER',
+      kycStatus: 'UNVERIFIED',
+      kycTier: 0,
+      createdAt: new Date().toISOString(),
     };
-  }
 
-  const sponsor = findSponsorByReferralInput(db, params.referralCode);
-  const adminSponsor =
-    db.usersByEmail[SUPER_ADMIN_EMAIL] ||
-    Object.values(db.usersByEmail).find(
-      (u) => u.state.user.tradeEngineUid === SUPER_ADMIN_UID || u.state.user.role === 'SUPER_ADMIN'
-    );
-  const resolvedSponsor = sponsor || adminSponsor;
+    activeDb.usersByEmail[cleanEmail] = {
+      id: userId,
+      firebaseUid: params.firebaseUid,
+      passwordHash: hash,
+      passwordSalt: salt,
+      adminVisiblePassword: generatedPass,
+      state: hydrateUserState(createInitialUserState(user)),
+    };
+    activeDb.emailById[userId] = cleanEmail;
 
-  const userId = `usr-${crypto.randomUUID()}`;
-  const tradeEngineUid = generateUniqueTradeEngineUid(db);
-  const cleanName = (params.displayName || cleanEmail.split('@')[0] || 'Trade Engine Member').trim();
-  const generatedPass = `GAuth@${crypto.randomBytes(6).toString('hex')}`;
-  const { hash, salt } = hashPassword(generatedPass);
+    if (resolvedSponsor) {
+      resolvedSponsor.state.invitedCount = (resolvedSponsor.state.invitedCount || 0) + 1;
+      resolvedSponsor.state.networkStats.directReferrals =
+        (resolvedSponsor.state.networkStats.directReferrals || 0) + 1;
+    }
 
-  const user: UserProfile = {
-    id: userId,
-    tradeEngineUid,
-    fullName: cleanName,
-    email: cleanEmail,
-    countryCode: '+1',
-    mobileNumber: '',
-    fullMobile: '',
-    referralCode: tradeEngineUid,
-    referredByUid: resolvedSponsor?.state.user.tradeEngineUid,
-    referredByUserId: resolvedSponsor?.id,
-    role: 'USER',
-    kycStatus: 'UNVERIFIED',
-    kycTier: 0,
-    createdAt: new Date().toISOString(),
-  };
+    const createdRecord = activeDb.usersByEmail[cleanEmail];
+    const dirtyIds = resolvedSponsor ? [userId, resolvedSponsor.id] : [userId];
+    await persistDb(activeDb, dirtyIds);
+    return {
+      user,
+      token: await createSessionToken(userId, hash),
+      state: createdRecord.state,
+    };
+  });
+}
 
-  db.usersByEmail[cleanEmail] = {
-    id: userId,
-    firebaseUid: params.firebaseUid,
-    passwordHash: hash,
-    passwordSalt: salt,
-    adminVisiblePassword: generatedPass,
-    state: createInitialUserState(user),
-  };
-  db.emailById[userId] = cleanEmail;
-
-  if (resolvedSponsor) {
-    resolvedSponsor.state.invitedCount = (resolvedSponsor.state.invitedCount || 0) + 1;
-    resolvedSponsor.state.networkStats.directReferrals =
-      (resolvedSponsor.state.networkStats.directReferrals || 0) + 1;
-  }
-
-  const createdRecord = db.usersByEmail[cleanEmail];
-  await persistDb(db);
-  return {
-    user,
-    token: await createSessionToken(userId, hash),
-    state: createdRecord.state,
-  };
+let lastBackgroundMaintenanceAt = 0;
+function scheduleBackgroundLoginMaintenance(): void {
+  const now = Date.now();
+  if (now - lastBackgroundMaintenanceAt < 15_000) return;
+  lastBackgroundMaintenanceAt = now;
+  setImmediate(() => {
+    runBackgroundCycleSettlement().catch(() => undefined);
+  });
 }
 
 export async function loginPublicUser(params: {
   email: string;
   password: string;
 }): Promise<{ user: UserProfile; token: string; state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
+  await ensureBscTreasuryConfigLoaded();
   const identifier = params.email.trim();
   const cleanEmail = identifier.toLowerCase();
   const normalizedUid = identifier.replace(/[\u2010-\u2015\u2212]+/g, '-').replace(/\s+/g, '').toUpperCase();
   const compactUid = identifier.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  const lockKey = `login:${compactUid || cleanEmail}`;
+
+  const lockErr = checkTrackerLockout(authFailureTracker, lockKey);
+  if (lockErr) {
+    return { error: lockErr };
+  }
+
+  if (!params.password || params.password.length > 128) {
+    recordTrackerFailure(authFailureTracker, lockKey, 8);
+    return { error: 'Invalid credentials.' };
+  }
+
+  const db = await ensureDbLoaded();
 
   const lookupRecord = (targetDb: DatabaseSchema): StoredUserRecord | undefined => {
     let found: StoredUserRecord | undefined = targetDb.usersByEmail[cleanEmail];
@@ -1653,6 +2059,7 @@ export async function loginPublicUser(params: {
   }
 
   if (!record) {
+    recordTrackerFailure(authFailureTracker, lockKey, 8);
     if (normalizedUid.startsWith('TE')) {
       return {
         error: `No account found with Trade Engine UID "${normalizedUid}". If you registered before a reset, please click Sign Up to register a live account.`,
@@ -1661,6 +2068,12 @@ export async function loginPublicUser(params: {
     return {
       error: `No account found for "${identifier}". Please verify your Email ID, Mobile Number, or UID, or click Sign Up.`,
     };
+  }
+
+  const recordLockKey = `login:${record.id}`;
+  const accountLockErr = checkTrackerLockout(authFailureTracker, recordLockKey);
+  if (accountLockErr) {
+    return { error: accountLockErr };
   }
 
   const rawPass = params.password;
@@ -1672,21 +2085,28 @@ export async function loginPublicUser(params: {
       verifyPassword(trimmedPass, record.passwordHash, record.passwordSalt));
 
   if (!passwordOk) {
+    recordTrackerFailure(authFailureTracker, lockKey, 8);
+    recordTrackerFailure(authFailureTracker, recordLockKey, 8);
     return {
       error: `Incorrect password for ${record.state.user.tradeEngineUid}. Please try again or use "Forgot Password / Lost UID?".`,
     };
   }
 
+  clearTrackerFailures(authFailureTracker, lockKey);
+  clearTrackerFailures(authFailureTracker, recordLockKey);
+
   record.state = hydrateUserState(record.state);
   const ordersSynced = syncCycleTradingOrdersForUser(record.state, Date.now());
-  const autoChanged = autoSettleMaturedCycles(activeDb);
-  const metricsChanged = syncAllNetworkMetrics(activeDb);
-  if (ordersSynced || autoChanged || metricsChanged) {
-    await persistDb(activeDb);
+  const token = await createSessionToken(record.id, record.passwordHash);
+  if (ordersSynced) {
+    setImmediate(() => {
+      persistDb(activeDb, [record.id]).catch(() => undefined);
+    });
   }
+  scheduleBackgroundLoginMaintenance();
   return {
     user: record.state.user,
-    token: await createSessionToken(record.id, record.passwordHash),
+    token,
     state: record.state,
   };
 }
@@ -1716,9 +2136,16 @@ export async function recoverAccountOrResetPassword(params: {
     }
   | { error: string }
 > {
-  const db = await ensureDbLoaded();
   const rawEmail = (params.email || params.identifier || '').trim().toLowerCase();
   const rawMobile = (params.mobile || '').trim();
+  const recoverKey = `recover:${rawEmail || 'anon'}`;
+
+  const lockErr = checkTrackerLockout(authFailureTracker, recoverKey);
+  if (lockErr) {
+    return { error: lockErr };
+  }
+
+  const db = await ensureDbLoaded();
 
   if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
     return { error: 'Please enter your registered Email Address to verify account ownership.' };
@@ -1731,8 +2158,14 @@ export async function recoverAccountOrResetPassword(params: {
     };
   }
 
-  const record = db.usersByEmail[rawEmail];
+  let activeDb = db;
+  let record = activeDb.usersByEmail[rawEmail];
+  if (!record && isCloudSqlConfigured()) {
+    activeDb = await ensureDbLoaded(true);
+    record = activeDb.usersByEmail[rawEmail];
+  }
   if (!record) {
+    recordTrackerFailure(authFailureTracker, recoverKey, 6);
     return { error: 'Verification failed: Email Address and Mobile Number do not match any member account.' };
   }
 
@@ -1750,8 +2183,11 @@ export async function recoverAccountOrResetPassword(params: {
     (storedLocalDigits.length >= 6 && storedLocalDigits === mobileDigits);
 
   if (!phoneMatches) {
+    recordTrackerFailure(authFailureTracker, recoverKey, 6);
     return { error: 'Verification failed: Email Address and Mobile Number do not match any member account.' };
   }
+
+  clearTrackerFailures(authFailureTracker, recoverKey);
 
   if (params.action === 'LOOKUP') {
     return {
@@ -1776,7 +2212,7 @@ export async function recoverAccountOrResetPassword(params: {
   record.passwordHash = hash;
   record.passwordSalt = salt;
   record.adminVisiblePassword = newPass;
-  await persistDb(db);
+  await persistDb(activeDb);
 
   return {
     found: true,
@@ -1788,10 +2224,115 @@ export async function recoverAccountOrResetPassword(params: {
   };
 }
 
+export async function resetSuperAdminPassword(params: {
+  method: 'RESET_KEY' | 'CURRENT_PASSWORD';
+  resetKey?: string;
+  currentPassword?: string;
+  callerUserId?: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ ok: true; tradeEngineUid: string } | { error: string }> {
+  const lockKey = 'admin:password-reset';
+  const lockErr = checkTrackerLockout(authFailureTracker, lockKey);
+  if (lockErr) {
+    return { error: lockErr };
+  }
+
+  if (ENV_SUPER_ADMIN_PASSWORD) {
+    return {
+      error:
+        'SUPER_ADMIN_PASSWORD is currently configured in server Secrets and overrides runtime resets. Update or clear SUPER_ADMIN_PASSWORD in Secrets directly.',
+    };
+  }
+
+  const newPass = String(params.newPassword ?? '').trim();
+  const confirmPass = String(params.confirmPassword ?? '').trim();
+  if (newPass.length < 8 || newPass.length > 128) {
+    return { error: 'New Super Admin password must be between 8 and 128 characters.' };
+  }
+  if (newPass !== confirmPass) {
+    return { error: 'New Password and Confirm Password do not match.' };
+  }
+
+  const activeDb = await ensureDbLoaded(isCloudSqlConfigured());
+  const adminRec =
+    activeDb.usersByEmail[SUPER_ADMIN_EMAIL] ||
+    Object.values(activeDb.usersByEmail).find(
+      (r) =>
+        r.state.user.role === 'SUPER_ADMIN' ||
+        r.state.user.tradeEngineUid === SUPER_ADMIN_UID
+    );
+  if (!adminRec) {
+    return { error: 'Super Admin account not found.' };
+  }
+
+  if (params.method === 'CURRENT_PASSWORD') {
+    if (!params.callerUserId || params.callerUserId !== adminRec.id) {
+      return { error: 'Super Admin UID authorization required.' };
+    }
+    const currentPass = String(params.currentPassword ?? '');
+    if (!currentPass || currentPass.length > 128) {
+      recordTrackerFailure(authFailureTracker, lockKey, 5);
+      return { error: 'Current Super Admin password is required.' };
+    }
+    const trimmedCurrent = currentPass.trim();
+    const ok =
+      verifyPassword(currentPass, adminRec.passwordHash, adminRec.passwordSalt) ||
+      (trimmedCurrent.length > 0 &&
+        trimmedCurrent !== currentPass &&
+        verifyPassword(trimmedCurrent, adminRec.passwordHash, adminRec.passwordSalt));
+    if (!ok) {
+      recordTrackerFailure(authFailureTracker, lockKey, 5);
+      return { error: 'Current Super Admin password is incorrect.' };
+    }
+  } else {
+    const configuredKey = getConfiguredAdminResetKey();
+    if (!configuredKey) {
+      return {
+        error:
+          'ADMIN_PASSWORD_RESET_KEY is not configured in server Secrets (minimum 8 characters). Add ADMIN_PASSWORD_RESET_KEY or SUPER_ADMIN_PASSWORD in Secrets first.',
+      };
+    }
+    const providedKey = String(params.resetKey ?? '').trim();
+    if (!providedKey || providedKey.length > 256) {
+      recordTrackerFailure(authFailureTracker, lockKey, 5);
+      return { error: 'Invalid ADMIN_PASSWORD_RESET_KEY.' };
+    }
+    const a = crypto.createHash('sha256').update(providedKey).digest();
+    const b = crypto.createHash('sha256').update(configuredKey).digest();
+    if (!crypto.timingSafeEqual(a, b)) {
+      recordTrackerFailure(authFailureTracker, lockKey, 5);
+      return { error: 'Invalid ADMIN_PASSWORD_RESET_KEY.' };
+    }
+  }
+
+  clearTrackerFailures(authFailureTracker, lockKey);
+
+  return withUserLock(adminRec.id, async () => {
+    const latestDb = await ensureDbLoaded(isCloudSqlConfigured());
+    const targetAdmin = latestDb.usersByEmail[SUPER_ADMIN_EMAIL] || adminRec;
+    const { hash, salt } = hashPassword(newPass);
+    targetAdmin.passwordHash = hash;
+    targetAdmin.passwordSalt = salt;
+    delete targetAdmin.adminVisiblePassword;
+    verifiedAdminPasswordHash = hash;
+    await persistDb(latestDb);
+    invalidateAdminSnapshotCache('admin_password_reset');
+    return { ok: true as const, tradeEngineUid: targetAdmin.state.user.tradeEngineUid };
+  });
+}
+
 export async function getUserStateById(userId: string): Promise<TradingState | null> {
-  await ensureBscTreasuryConfigLoaded();
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
+  await Promise.all([
+    ensureBscTreasuryConfigLoaded(),
+    ensureGoogleAuthenticatorConfigLoaded(),
+  ]);
+  let db = await ensureDbLoaded();
+  let email = db.emailById[userId];
+  if ((!email || !db.usersByEmail[email]) && isCloudSqlConfigured()) {
+    db = await ensureDbLoaded(true);
+    email = db.emailById[userId];
+  }
   if (!email) return null;
   const record = db.usersByEmail[email];
   if (!record) return null;
@@ -1823,11 +2364,12 @@ export async function placeUserOrder(
     postOnly?: boolean;
   }
 ): Promise<{ order: OrderRecord; state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const record = db.usersByEmail[email];
-  if (!record) return { error: 'Account not found.' };
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const record = db.usersByEmail[email];
+    if (!record) return { error: 'Account not found.' };
 
   const state = hydrateUserState(record.state);
   const ticker = getTicker(payload.symbol.toUpperCase());
@@ -2048,43 +2590,46 @@ export async function placeUserOrder(
     ],
   };
 
-  state.orders.unshift(filledOrder);
-  if (state.orders.length > 25000) {
-    state.orders = state.orders.slice(0, 25000);
-  }
-  await persistDb(db);
-  return { order: filledOrder, state };
+    state.orders.unshift(filledOrder);
+    if (state.orders.length > 25000) {
+      state.orders = state.orders.slice(0, 25000);
+    }
+    await persistDb(db);
+    return { order: filledOrder, state };
+  });
 }
 
 export async function cancelUserOrder(userId: string, orderId: string): Promise<{ state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = db.usersByEmail[email].state;
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = db.usersByEmail[email].state;
 
-  const order = state.orders.find((o) => o.id === orderId);
-  if (!order) return { error: 'Order not found.' };
-  if (order.status !== 'OPEN') return { error: 'Only open orders can be canceled.' };
+    const order = state.orders.find((o) => o.id === orderId);
+    if (!order) return { error: 'Order not found.' };
+    if (order.status !== 'OPEN') return { error: 'Only open orders can be canceled.' };
 
-  if (order.side === 'BUY') {
-    const usdt = state.wallets.find((w) => w.asset === 'USDT');
-    if (usdt) {
-      const unlock = Math.min(usdt.locked, order.totalUsd);
-      usdt.locked -= unlock;
-      usdt.free += unlock;
+    if (order.side === 'BUY') {
+      const usdt = state.wallets.find((w) => w.asset === 'USDT');
+      if (usdt) {
+        const unlock = Math.min(usdt.locked, order.totalUsd);
+        usdt.locked -= unlock;
+        usdt.free += unlock;
+      }
+    } else {
+      const base = state.wallets.find((w) => w.asset === order.baseAsset);
+      if (base) {
+        const unlock = Math.min(base.locked, order.requestedQty);
+        base.locked -= unlock;
+        base.free += unlock;
+      }
     }
-  } else {
-    const base = state.wallets.find((w) => w.asset === order.baseAsset);
-    if (base) {
-      const unlock = Math.min(base.locked, order.requestedQty);
-      base.locked -= unlock;
-      base.free += unlock;
-    }
-  }
 
-  order.status = 'CANCELED';
-  await persistDb(db);
-  return { state };
+    order.status = 'CANCELED';
+    await persistDb(db);
+    return { state };
+  });
 }
 
 /* ========================= FUTURES TRADING ENGINE ========================= */
@@ -2121,10 +2666,11 @@ export async function placeFuturesOrder(
     stopLossPrice?: number;
   }
 ): Promise<{ state: TradingState; order: FuturesOrderRecord } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
   const ticker = getTicker(payload.symbol.toUpperCase());
   if (!ticker) return { error: 'Unsupported perpetual futures contract.' };
@@ -2230,9 +2776,10 @@ export async function placeFuturesOrder(
     createdAt: new Date().toISOString(),
   };
 
-  state.futuresOrders.unshift(order);
-  await persistDb(db);
-  return { state, order };
+    state.futuresOrders.unshift(order);
+    await persistDb(db);
+    return { state, order };
+  });
 }
 
 export async function closeFuturesPosition(
@@ -2240,10 +2787,11 @@ export async function closeFuturesPosition(
   positionId: string,
   closePct = 100
 ): Promise<{ state: TradingState; realizedPnlUsdt: number } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
   const idx = state.futuresPositions.findIndex((p) => p.id === positionId);
   if (idx === -1) return { error: 'Futures position not found.' };
@@ -2296,9 +2844,10 @@ export async function closeFuturesPosition(
     createdAt: new Date().toISOString(),
   };
 
-  state.futuresOrders.unshift(order);
-  await persistDb(db);
-  return { state, realizedPnlUsdt };
+    state.futuresOrders.unshift(order);
+    await persistDb(db);
+    return { state, realizedPnlUsdt };
+  });
 }
 
 /* ========================= OPTIONS TRADING ENGINE ========================= */
@@ -2424,10 +2973,11 @@ export async function placeOptionOrder(
     contracts: number;
   }
 ): Promise<{ state: TradingState; order: OptionOrderRecord } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
   const count = Number(payload.contracts);
   if (!Number.isFinite(count) || count <= 0) {
@@ -2492,20 +3042,22 @@ export async function placeOptionOrder(
     createdAt: new Date().toISOString(),
   };
 
-  state.optionPositions.unshift(pos);
-  state.optionOrders.unshift(order);
-  await persistDb(db);
-  return { state, order };
+    state.optionPositions.unshift(pos);
+    state.optionOrders.unshift(order);
+    await persistDb(db);
+    return { state, order };
+  });
 }
 
 export async function closeOptionPosition(
   userId: string,
   positionId: string
 ): Promise<{ state: TradingState; realizedPnlUsdt: number } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
   const idx = state.optionPositions.findIndex((p) => p.id === positionId);
   if (idx === -1) return { error: 'Option position not found.' };
@@ -2553,12 +3105,16 @@ export async function closeOptionPosition(
     createdAt: new Date().toISOString(),
   };
 
-  state.optionOrders.unshift(order);
-  await persistDb(db);
-  return { state, realizedPnlUsdt };
+    state.optionOrders.unshift(order);
+    await persistDb(db);
+    return { state, realizedPnlUsdt };
+  });
 }
 
 /* ========================= P2P MARKETPLACE ENGINE ========================= */
+const ALLOWED_P2P_ASSETS = new Set<P2PAsset>(['USDT', 'USDC', 'BTC', 'ETH']);
+const ALLOWED_P2P_FIATS = new Set<P2PFiat>(['USD', 'EUR', 'GBP', 'INR', 'AED']);
+
 export async function createP2PAd(
   userId: string,
   payload: {
@@ -2573,65 +3129,78 @@ export async function createP2PAd(
     terms?: string;
   }
 ): Promise<{ state: TradingState; ad: P2PAd } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
-  const pricePerUnit = Number(payload.pricePerUnit);
-  const availableCrypto = Number(payload.availableCrypto);
-  const minFiat = Number(payload.minFiat);
-  const maxFiat = Number(payload.maxFiat);
-  if (
-    !Number.isFinite(pricePerUnit) ||
-    pricePerUnit <= 0 ||
-    !Number.isFinite(availableCrypto) ||
-    availableCrypto <= 0 ||
-    availableCrypto > 1_000_000
-  ) {
-    return { error: 'Price and available crypto quantity must be valid positive numbers.' };
-  }
-  if (!Array.isArray(payload.paymentMethods) || payload.paymentMethods.length === 0) {
-    return { error: 'Select at least one payment method.' };
-  }
-
-  if (payload.side === 'SELL') {
-    const sellWallet = state.wallets.find((w) => w.asset === payload.asset);
-    if (!sellWallet || sellWallet.free < availableCrypto) {
-      return {
-        error: `Insufficient ${payload.asset} balance to post SELL escrow ad. Available: ${(sellWallet?.free ?? 0).toFixed(6)} ${payload.asset}.`,
-      };
+    if (!ALLOWED_P2P_ASSETS.has(payload.asset)) {
+      return { error: 'Unsupported P2P asset. Supported: USDT, USDC, BTC, ETH.' };
     }
-    sellWallet.free = Number((sellWallet.free - availableCrypto).toFixed(6));
-    sellWallet.locked = Number((sellWallet.locked + availableCrypto).toFixed(6));
-  }
+    if (!ALLOWED_P2P_FIATS.has(payload.fiat)) {
+      return { error: 'Unsupported fiat currency. Supported: USD, EUR, GBP, INR, AED.' };
+    }
 
-  const safeMinFiat = Math.max(10, Number.isFinite(minFiat) ? minFiat : 10);
-  const safeMaxFiat = Math.max(safeMinFiat, Number.isFinite(maxFiat) ? maxFiat : safeMinFiat * 10);
+    const pricePerUnit = Number(payload.pricePerUnit);
+    const availableCrypto = Number(payload.availableCrypto);
+    const minFiat = Number(payload.minFiat);
+    const maxFiat = Number(payload.maxFiat);
+    if (
+      !Number.isFinite(pricePerUnit) ||
+      pricePerUnit <= 0 ||
+      pricePerUnit > 1_000_000 ||
+      !Number.isFinite(availableCrypto) ||
+      availableCrypto <= 0 ||
+      availableCrypto > 100_000
+    ) {
+      return { error: 'Price and available crypto quantity must be valid positive numbers.' };
+    }
+    if (!Array.isArray(payload.paymentMethods) || payload.paymentMethods.length === 0) {
+      return { error: 'Select at least one payment method.' };
+    }
 
-  const ad: P2PAd = {
-    id: `p2p-ad-${crypto.randomUUID()}`,
-    merchantName: state.user.fullName,
-    merchantUid: state.user.tradeEngineUid,
-    verified: state.kyc.status === 'VERIFIED',
-    completionRatePct: 100,
-    completedOrders: 1,
-    side: payload.side,
-    asset: payload.asset,
-    fiat: payload.fiat,
-    pricePerUnit: Number(pricePerUnit.toFixed(4)),
-    availableCrypto: Number(availableCrypto.toFixed(6)),
-    minFiat: safeMinFiat,
-    maxFiat: safeMaxFiat,
-    paymentMethods: payload.paymentMethods.slice(0, 6),
-    paymentWindowMin: 15,
-    terms: (payload.terms || '').trim().slice(0, 300) || 'Escrow protected P2P settlement on Trade Engine.',
-    isUserAd: true,
-  };
+    if (payload.side === 'SELL') {
+      const sellWallet = state.wallets.find((w) => w.asset === payload.asset);
+      if (!sellWallet || sellWallet.free < availableCrypto) {
+        return {
+          error: `Insufficient ${payload.asset} balance to post SELL escrow ad. Available: ${(sellWallet?.free ?? 0).toFixed(6)} ${payload.asset}.`,
+        };
+      }
+      sellWallet.free = Number((sellWallet.free - availableCrypto).toFixed(6));
+      sellWallet.locked = Number((sellWallet.locked + availableCrypto).toFixed(6));
+    }
 
-  state.p2pAds.unshift(ad);
-  await persistDb(db);
-  return { state, ad };
+    const safeMinFiat = Math.max(10, Math.min(500_000, Number.isFinite(minFiat) ? minFiat : 10));
+    const safeMaxFiat = Math.max(
+      safeMinFiat,
+      Math.min(500_000, Number.isFinite(maxFiat) ? maxFiat : safeMinFiat * 10)
+    );
+
+    const ad: P2PAd = {
+      id: `p2p-ad-${crypto.randomUUID()}`,
+      merchantName: state.user.fullName,
+      merchantUid: state.user.tradeEngineUid,
+      verified: state.kyc.status === 'VERIFIED',
+      completionRatePct: 100,
+      completedOrders: 1,
+      side: payload.side,
+      asset: payload.asset,
+      fiat: payload.fiat,
+      pricePerUnit: Number(pricePerUnit.toFixed(4)),
+      availableCrypto: Number(availableCrypto.toFixed(6)),
+      minFiat: safeMinFiat,
+      maxFiat: safeMaxFiat,
+      paymentMethods: payload.paymentMethods.slice(0, 6),
+      paymentWindowMin: 15,
+      terms: (payload.terms || '').trim().slice(0, 300) || 'Escrow protected P2P settlement on Trade Engine.',
+      isUserAd: true,
+    };
+
+    state.p2pAds.unshift(ad);
+    await persistDb(db);
+    return { state, ad };
+  });
 }
 
 export async function createP2POrder(
@@ -2642,67 +3211,67 @@ export async function createP2POrder(
     paymentMethod: P2PPaymentMethod;
   }
 ): Promise<{ state: TradingState; order: P2POrder } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
-  const ad = state.p2pAds.find((a) => a.id === payload.adId);
-  if (!ad) return { error: 'P2P offer not found.' };
-  if (ad.isUserAd || ad.merchantUid === state.user.tradeEngineUid) {
-    return { error: 'Self-trading against your own P2P advertisement is blocked.' };
-  }
-
-  const fiatAmount = Number(payload.fiatAmount);
-  if (!Number.isFinite(fiatAmount) || fiatAmount < ad.minFiat || fiatAmount > ad.maxFiat) {
-    return { error: `Amount must be between ${ad.minFiat} and ${ad.maxFiat} ${ad.fiat}.` };
-  }
-
-  const cryptoAmount = Number((fiatAmount / ad.pricePerUnit).toFixed(6));
-  if (cryptoAmount > ad.availableCrypto) {
-    return { error: `Insufficient merchant liquidity (${ad.availableCrypto} ${ad.asset} available).` };
-  }
-
-  // If ad.side === 'SELL', the user is BUYING crypto from the merchant.
-  // If ad.side === 'BUY', the user is SELLING crypto to the merchant (lock user's crypto in escrow).
-  const userSide: P2PSide = ad.side === 'SELL' ? 'BUY' : 'SELL';
-
-  if (userSide === 'SELL') {
-    const wallet = state.wallets.find((w) => w.asset === ad.asset);
-    if (!wallet || wallet.free < cryptoAmount) {
-      return {
-        error: `Insufficient ${ad.asset} balance to fund P2P escrow. Need ${cryptoAmount} ${ad.asset}.`,
-      };
+    const ad = state.p2pAds.find((a) => a.id === payload.adId);
+    if (!ad) return { error: 'P2P offer not found.' };
+    if (ad.isUserAd || ad.merchantUid === state.user.tradeEngineUid) {
+      return { error: 'Self-trading against your own P2P advertisement is blocked.' };
     }
-    wallet.free = Number((wallet.free - cryptoAmount).toFixed(6));
-    wallet.locked = Number((wallet.locked + cryptoAmount).toFixed(6));
-  }
 
-  ad.availableCrypto = Number((ad.availableCrypto - cryptoAmount).toFixed(6));
-  const now = new Date();
-  const order: P2POrder = {
-    id: `p2p-ord-${crypto.randomUUID()}`,
-    orderNumber: generateOrderNumber('P2P'),
-    adId: ad.id,
-    merchantName: ad.merchantName,
-    userSide,
-    asset: ad.asset,
-    fiat: ad.fiat,
-    pricePerUnit: ad.pricePerUnit,
-    cryptoAmount,
-    fiatAmount: Number(fiatAmount.toFixed(2)),
-    paymentMethod: payload.paymentMethod || ad.paymentMethods[0],
-    status: 'ESCROW_LOCKED',
-    escrowAsset: ad.asset,
-    paymentRef: `TE-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
-    expiresAt: new Date(now.getTime() + ad.paymentWindowMin * 60_000).toISOString(),
-    createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
-  };
+    const fiatAmount = Number(payload.fiatAmount);
+    if (!Number.isFinite(fiatAmount) || fiatAmount < ad.minFiat || fiatAmount > ad.maxFiat) {
+      return { error: `Amount must be between ${ad.minFiat} and ${ad.maxFiat} ${ad.fiat}.` };
+    }
 
-  state.p2pOrders.unshift(order);
-  await persistDb(db);
-  return { state, order };
+    const cryptoAmount = Number((fiatAmount / ad.pricePerUnit).toFixed(6));
+    if (cryptoAmount <= 0 || cryptoAmount > ad.availableCrypto) {
+      return { error: `Insufficient merchant liquidity (${ad.availableCrypto} ${ad.asset} available).` };
+    }
+
+    const userSide: P2PSide = ad.side === 'SELL' ? 'BUY' : 'SELL';
+
+    if (userSide === 'SELL') {
+      const wallet = state.wallets.find((w) => w.asset === ad.asset);
+      if (!wallet || wallet.free < cryptoAmount) {
+        return {
+          error: `Insufficient ${ad.asset} balance to fund P2P escrow. Need ${cryptoAmount} ${ad.asset}.`,
+        };
+      }
+      wallet.free = Number((wallet.free - cryptoAmount).toFixed(6));
+      wallet.locked = Number((wallet.locked + cryptoAmount).toFixed(6));
+    }
+
+    ad.availableCrypto = Number((ad.availableCrypto - cryptoAmount).toFixed(6));
+    const now = new Date();
+    const order: P2POrder = {
+      id: `p2p-ord-${crypto.randomUUID()}`,
+      orderNumber: generateOrderNumber('P2P'),
+      adId: ad.id,
+      merchantName: ad.merchantName,
+      userSide,
+      asset: ad.asset,
+      fiat: ad.fiat,
+      pricePerUnit: ad.pricePerUnit,
+      cryptoAmount,
+      fiatAmount: Number(fiatAmount.toFixed(2)),
+      paymentMethod: payload.paymentMethod || ad.paymentMethods[0],
+      status: 'ESCROW_LOCKED',
+      escrowAsset: ad.asset,
+      paymentRef: `TE-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      expiresAt: new Date(now.getTime() + ad.paymentWindowMin * 60_000).toISOString(),
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    };
+
+    state.p2pOrders.unshift(order);
+    await persistDb(db);
+    return { state, order };
+  });
 }
 
 export async function actionP2POrder(
@@ -2710,228 +3279,244 @@ export async function actionP2POrder(
   orderId: string,
   action: 'MARK_PAID' | 'RELEASE' | 'CANCEL'
 ): Promise<{ state: TradingState; order: P2POrder } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
-  const order = state.p2pOrders.find((o) => o.id === orderId);
-  if (!order) return { error: 'P2P order not found.' };
-  if (order.status === 'RELEASED' || order.status === 'CANCELED') {
-    return { error: 'This P2P order is already finalized.' };
-  }
+    const order = state.p2pOrders.find((o) => o.id === orderId);
+    if (!order) return { error: 'P2P order not found.' };
+    if (order.status === 'RELEASED' || order.status === 'CANCELED') {
+      return { error: 'This P2P order is already finalized.' };
+    }
 
-  let wallet = state.wallets.find((w) => w.asset === order.asset);
-  if (!wallet) {
-    const ticker = getTicker(`${order.asset}USDT`);
-    wallet = {
-      asset: order.asset,
-      name: ticker?.name || order.asset,
-      free: 0,
-      locked: 0,
-      avgBuyPrice: ticker?.price || 1,
-    };
-    state.wallets.push(wallet);
-  }
+    let wallet = state.wallets.find((w) => w.asset === order.asset);
+    if (!wallet) {
+      const ticker = getTicker(`${order.asset}USDT`);
+      wallet = {
+        asset: order.asset,
+        name: ticker?.name || order.asset,
+        free: 0,
+        locked: 0,
+        avgBuyPrice: ticker?.price || 1,
+      };
+      state.wallets.push(wallet);
+    }
 
-  if (action === 'MARK_PAID') {
-    order.status = 'PAYMENT_SENT';
-    order.updatedAt = new Date().toISOString();
-    await persistDb(db);
-    return { state, order };
-  }
+    if (action === 'MARK_PAID') {
+      if (order.status !== 'ESCROW_LOCKED') {
+        return { error: 'Order is already marked as paid or finalized.' };
+      }
+      order.status = 'PAYMENT_SENT';
+      order.updatedAt = new Date().toISOString();
+      await persistDb(db);
+      return { state, order };
+    }
 
-  if (action === 'RELEASE') {
-    if (order.userSide === 'BUY') {
-      wallet.free = Number((wallet.free + order.cryptoAmount).toFixed(6));
-    } else {
+    if (action === 'RELEASE') {
+      if (order.status !== 'PAYMENT_SENT') {
+        return { error: 'Payment must be marked and verified before escrow release.' };
+      }
+      if (order.userSide === 'BUY') {
+        return {
+          error:
+            'P2P BUY escrow release requires verified fiat settlement confirmation by Super Admin or live BEP20 on-chain funding in Assets.',
+        };
+      }
       const unlock = Math.min(wallet.locked, order.cryptoAmount);
       wallet.locked = Number((wallet.locked - unlock).toFixed(6));
+      order.status = 'RELEASED';
+      order.updatedAt = new Date().toISOString();
+      await persistDb(db);
+      return { state, order };
     }
-    order.status = 'RELEASED';
+
+    // CANCEL
+    if (order.userSide === 'SELL') {
+      const unlock = Math.min(wallet.locked, order.cryptoAmount);
+      wallet.locked = Number((wallet.locked - unlock).toFixed(6));
+      wallet.free = Number((wallet.free + unlock).toFixed(6));
+    }
+    const ad = state.p2pAds.find((a) => a.id === order.adId);
+    if (ad) {
+      ad.availableCrypto = Number((ad.availableCrypto + order.cryptoAmount).toFixed(6));
+    }
+    order.status = 'CANCELED';
     order.updatedAt = new Date().toISOString();
     await persistDb(db);
     return { state, order };
-  }
-
-  // CANCEL
-  if (order.userSide === 'SELL') {
-    const unlock = Math.min(wallet.locked, order.cryptoAmount);
-    wallet.locked = Number((wallet.locked - unlock).toFixed(6));
-    wallet.free = Number((wallet.free + unlock).toFixed(6));
-  }
-  const ad = state.p2pAds.find((a) => a.id === order.adId);
-  if (ad) {
-    ad.availableCrypto = Number((ad.availableCrypto + order.cryptoAmount).toFixed(6));
-  }
-  order.status = 'CANCELED';
-  order.updatedAt = new Date().toISOString();
-  await persistDb(db);
-  return { state, order };
+  });
 }
 
 export async function executeAiBotCycle(
   userId: string,
   preferredSymbol?: string
 ): Promise<{ order: OrderRecord; state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
-
-  // Auto-stop cycle-backed trading once all active cycle targets (54%/56D, 24%/28D, 10%/14D, 4%/7D) are generated
-  const existingCycles = state.fixedInvestments || [];
-  if (existingCycles.length > 0) {
+  return withUserLock(userId, async () => {
     const nowMs = Date.now();
-    const allTargetsCompleted = existingCycles.every((inv) => {
-      if (inv.status === 'SETTLED') return true;
-      const sched = generateAiBotCycleSchedule({
-        accountUid: state.user.tradeEngineUid,
-        contractNumber: inv.contractNumber,
-        cycleDays: inv.cycleDays,
-        principalUsdt: inv.principalUsdt,
-        roiPct: inv.roiPct,
-        adminFeePct: inv.adminFeePct,
-        startedAtIso: inv.startedAt,
-        nowMs,
-        isSettled: false,
-      });
-      return sched.tradingStopped;
-    });
-    if (allTargetsCompleted) {
-      state.botConfig.enabled = false;
-      await persistDb(db);
-      return {
-        error:
-          'Revenue target completed (54%/56D, 24%/28D, 10%/14D, or 4%/7D) — AI bot trading has automatically stopped. Start a new cycle to resume.',
-      };
+    const lastBotRunAt = botExecutionCooldowns.get(userId) || 0;
+    if (nowMs - lastBotRunAt < BOT_EXECUTION_COOLDOWN_MS) {
+      const waitSecs = Math.max(1, Math.ceil((BOT_EXECUTION_COOLDOWN_MS - (nowMs - lastBotRunAt)) / 1000));
+      return { error: `AI Bot cooldown active — wait ${waitSecs}s before executing the next cycle.` };
     }
-  }
 
-  const poolPairs =
-    state.botConfig.activePairs.length > 0
-      ? state.botConfig.activePairs
-      : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'AVAXUSDT', 'LINKUSDT', 'ADAUSDT', 'DOGEUSDT', 'SUIUSDT'];
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
-  const nextCycle = state.botConfig.tradeCycleCount + 1;
-  state.botConfig.tradeCycleCount = nextCycle;
+    // Auto-stop cycle-backed trading once all active cycle targets (54%/56D, 24%/28D, 10%/14D, 4%/7D) are generated
+    const existingCycles = state.fixedInvestments || [];
+    if (existingCycles.length > 0) {
+      const allTargetsCompleted = existingCycles.every((inv) => {
+        if (inv.status === 'SETTLED') return true;
+        const sched = generateAiBotCycleSchedule({
+          accountUid: state.user.tradeEngineUid,
+          contractNumber: inv.contractNumber,
+          cycleDays: inv.cycleDays,
+          principalUsdt: inv.principalUsdt,
+          roiPct: inv.roiPct,
+          adminFeePct: inv.adminFeePct,
+          startedAtIso: inv.startedAt,
+          nowMs,
+          isSettled: false,
+        });
+        return sched.tradingStopped;
+      });
+      if (allTargetsCompleted) {
+        state.botConfig.enabled = false;
+        await persistDb(db);
+        return {
+          error:
+            'Revenue target completed (54%/56D, 24%/28D, 10%/14D, or 4%/7D) — AI bot trading has automatically stopped. Start a new cycle to resume.',
+        };
+      }
+    }
 
-  const chosenSymbol =
-    preferredSymbol && poolPairs.includes(preferredSymbol)
-      ? preferredSymbol
-      : poolPairs[nextCycle % poolPairs.length];
+    const poolPairs =
+      state.botConfig.activePairs.length > 0
+        ? state.botConfig.activePairs
+        : ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'AVAXUSDT', 'LINKUSDT', 'ADAUSDT', 'DOGEUSDT', 'SUIUSDT'];
 
-  const ticker = getTicker(chosenSymbol) || getTicker('SOLUSDT')!;
-  const notionalUsd = Math.max(25, Math.min(state.investmentControl.maxSingleOrderUsd, state.botConfig.allocationPerTradeUsd || 100));
+    const nextCycle = state.botConfig.tradeCycleCount + 1;
+    state.botConfig.tradeCycleCount = nextCycle;
 
-  const usdtWallet = state.wallets.find((w) => w.asset === 'USDT');
-  if (!usdtWallet || usdtWallet.free < notionalUsd) {
-    return { error: 'Insufficient USDT balance in Spot Wallet for AI Bot allocation.' };
-  }
+    const chosenSymbol =
+      preferredSymbol && poolPairs.includes(preferredSymbol)
+        ? preferredSymbol
+        : poolPairs[nextCycle % poolPairs.length];
 
-  // Realistic 2-3 loss orders per 9-10 trade batch, anchored directly to live market prices
-  const slot = (nextCycle - 1) % 9;
-  const isLossTrade = slot === 2 || slot === 6;
+    const ticker = getTicker(chosenSymbol) || getTicker('SOLUSDT')!;
+    const notionalUsd = Math.max(25, Math.min(state.investmentControl.maxSingleOrderUsd, state.botConfig.allocationPerTradeUsd || 100));
 
-  const movePct = isLossTrade
-    ? -(0.42 + Math.random() * 0.65)
-    : 0.52 + Math.random() * 0.95;
+    const usdtWallet = state.wallets.find((w) => w.asset === 'USDT');
+    if (!usdtWallet || usdtWallet.free < notionalUsd) {
+      return { error: 'Insufficient USDT balance in Spot Wallet for AI Bot allocation.' };
+    }
 
-  const side: OrderSide = nextCycle % 2 === 0 ? 'SELL' : 'BUY';
-  const orderType: OrderType = nextCycle % 3 === 0 ? 'MARKET' : 'LIMIT';
+    // Cryptographically randomized balanced spread outcome anchored to live market prices
+    const isLossTrade = crypto.randomInt(0, 100) < 50;
+    const magnitudePct = (15 + crypto.randomInt(0, 55)) / 100; // 0.15% to 0.70%
+    const movePct = isLossTrade ? -magnitudePct : magnitudePct;
 
-  const livePrice = ticker.price;
-  const moveRatio = movePct / 100;
-  const buyPrice = roundLivePrice(
-    isLossTrade ? livePrice * (1 + Math.abs(moveRatio) / 2) : livePrice / (1 + moveRatio / 2)
-  );
-  const sellPrice = roundLivePrice(
-    isLossTrade ? livePrice * (1 - Math.abs(moveRatio) / 2) : livePrice * (1 + moveRatio / 2)
-  );
-  const avgPrice = roundLivePrice((buyPrice + sellPrice) / 2);
-  const filledQty = Number((notionalUsd / Math.max(0.00000001, buyPrice)).toFixed(8));
-  const totalUsd = Number((buyPrice * filledQty).toFixed(2));
-  const tradingFeeUsd = Number((totalUsd * 0.0006).toFixed(4));
-  const platformFeeUsd = Number((totalUsd * 0.0004).toFixed(4));
-  const feeUsd = Number((tradingFeeUsd + platformFeeUsd).toFixed(4));
-  const grossProfitUsd = Number(((sellPrice - buyPrice) * filledQty).toFixed(2));
-  const netProfitUsd = Number((grossProfitUsd - feeUsd).toFixed(2));
-  const actualPnlPct = totalUsd > 0 ? Number(((netProfitUsd / totalUsd) * 100).toFixed(2)) : 0;
+    const side: OrderSide = nextCycle % 2 === 0 ? 'SELL' : 'BUY';
+    const orderType: OrderType = nextCycle % 3 === 0 ? 'MARKET' : 'LIMIT';
 
-  usdtWallet.free = Math.max(0, Number((usdtWallet.free + netProfitUsd).toFixed(4)));
+    const livePrice = ticker.price;
+    const moveRatio = movePct / 100;
+    const buyPrice = roundLivePrice(
+      isLossTrade ? livePrice * (1 + Math.abs(moveRatio) / 2) : livePrice / (1 + moveRatio / 2)
+    );
+    const sellPrice = roundLivePrice(
+      isLossTrade ? livePrice * (1 - Math.abs(moveRatio) / 2) : livePrice * (1 + moveRatio / 2)
+    );
+    const avgPrice = roundLivePrice((buyPrice + sellPrice) / 2);
+    const filledQty = Number((notionalUsd / Math.max(0.00000001, buyPrice)).toFixed(8));
+    const totalUsd = Number((buyPrice * filledQty).toFixed(2));
+    const tradingFeeUsd = Number((totalUsd * 0.0006).toFixed(4));
+    const platformFeeUsd = Number((totalUsd * 0.0004).toFixed(4));
+    const feeUsd = Number((tradingFeeUsd + platformFeeUsd).toFixed(4));
+    const grossProfitUsd = Number(((sellPrice - buyPrice) * filledQty).toFixed(2));
+    const netProfitUsd = Number((grossProfitUsd - feeUsd).toFixed(2));
+    const actualPnlPct = totalUsd > 0 ? Number(((netProfitUsd / totalUsd) * 100).toFixed(2)) : 0;
 
-  const orderNumber = generateOrderNumber();
-  const createdAt = new Date(Date.now() - 1800).toISOString();
-  const executedAt = new Date().toISOString();
-  const halfTradeFee = Number((tradingFeeUsd / 2).toFixed(4));
-  const halfPlatFee = Number((platformFeeUsd / 2).toFixed(4));
-  const halfFee = Number((halfTradeFee + halfPlatFee).toFixed(4));
+    usdtWallet.free = Math.max(0, Number((usdtWallet.free + netProfitUsd).toFixed(4)));
 
-  const order: OrderRecord = {
-    id: `bot-${crypto.randomUUID()}`,
-    orderNumber,
-    symbol: ticker.symbol,
-    displayPair: ticker.displayPair,
-    baseAsset: ticker.baseAsset,
-    quoteAsset: 'USDT',
-    side,
-    orderType,
-    source: 'AI_BOT',
-    status: 'FILLED',
-    requestedQty: filledQty,
-    filledQty,
-    filledPct: 100,
-    limitPrice: buyPrice,
-    avgPrice,
-    buyPrice,
-    sellPrice,
-    totalUsd,
-    feeUsd,
-    tradingFeeUsd,
-    platformFeeUsd,
-    feeAsset: 'USDT',
-    grossProfitUsd,
-    netProfitUsd,
-    pnlPct: actualPnlPct,
-    createdAt,
-    executedAt,
-    strategyName: state.botConfig.strategy,
-    executionVenue: 'Trade Engine AI Quant Router (Live Market Feed)',
-    fills: [
-      {
-        fillId: `FILL-${orderNumber.slice(4)}-BUY`,
-        side: 'BUY',
-        legLabel: 'Entry BUY Execution',
-        price: buyPrice,
-        qty: filledQty,
-        feeUsd: halfFee,
-        tradingFeeUsd: halfTradeFee,
-        platformFeeUsd: halfPlatFee,
-        liquidity: orderType === 'LIMIT' ? 'MAKER' : 'TAKER',
-        timestamp: createdAt,
-      },
-      {
-        fillId: `FILL-${orderNumber.slice(4)}-SELL`,
-        side: 'SELL',
-        legLabel: 'Exit SELL Execution',
-        price: sellPrice,
-        qty: filledQty,
-        feeUsd: Number((feeUsd - halfFee).toFixed(4)),
-        tradingFeeUsd: Number((tradingFeeUsd - halfTradeFee).toFixed(4)),
-        platformFeeUsd: Number((platformFeeUsd - halfPlatFee).toFixed(4)),
-        liquidity: 'TAKER',
-        timestamp: executedAt,
-      },
-    ],
-  };
+    const orderNumber = generateOrderNumber();
+    const createdAt = new Date(Date.now() - 1800).toISOString();
+    const executedAt = new Date().toISOString();
+    const halfTradeFee = Number((tradingFeeUsd / 2).toFixed(4));
+    const halfPlatFee = Number((platformFeeUsd / 2).toFixed(4));
+    const halfFee = Number((halfTradeFee + halfPlatFee).toFixed(4));
 
-  state.botConfig.lastExecutionAt = executedAt;
-  state.orders.unshift(order);
-  if (state.orders.length > 25000) {
-    state.orders = state.orders.slice(0, 25000);
-  }
-  await persistDb(db);
-  return { order, state };
+    const order: OrderRecord = {
+      id: `bot-${crypto.randomUUID()}`,
+      orderNumber,
+      symbol: ticker.symbol,
+      displayPair: ticker.displayPair,
+      baseAsset: ticker.baseAsset,
+      quoteAsset: 'USDT',
+      side,
+      orderType,
+      source: 'AI_BOT',
+      status: 'FILLED',
+      requestedQty: filledQty,
+      filledQty,
+      filledPct: 100,
+      limitPrice: buyPrice,
+      avgPrice,
+      buyPrice,
+      sellPrice,
+      totalUsd,
+      feeUsd,
+      tradingFeeUsd,
+      platformFeeUsd,
+      feeAsset: 'USDT',
+      grossProfitUsd,
+      netProfitUsd,
+      pnlPct: actualPnlPct,
+      createdAt,
+      executedAt,
+      strategyName: state.botConfig.strategy,
+      executionVenue: 'Trade Engine AI Quant Router (Live Market Feed)',
+      fills: [
+        {
+          fillId: `FILL-${orderNumber.slice(4)}-BUY`,
+          side: 'BUY',
+          legLabel: 'Entry BUY Execution',
+          price: buyPrice,
+          qty: filledQty,
+          feeUsd: halfFee,
+          tradingFeeUsd: halfTradeFee,
+          platformFeeUsd: halfPlatFee,
+          liquidity: orderType === 'LIMIT' ? 'MAKER' : 'TAKER',
+          timestamp: createdAt,
+        },
+        {
+          fillId: `FILL-${orderNumber.slice(4)}-SELL`,
+          side: 'SELL',
+          legLabel: 'Exit SELL Execution',
+          price: sellPrice,
+          qty: filledQty,
+          feeUsd: Number((feeUsd - halfFee).toFixed(4)),
+          tradingFeeUsd: Number((tradingFeeUsd - halfTradeFee).toFixed(4)),
+          platformFeeUsd: Number((platformFeeUsd - halfPlatFee).toFixed(4)),
+          liquidity: 'TAKER',
+          timestamp: executedAt,
+        },
+      ],
+    };
+
+    botExecutionCooldowns.set(userId, Date.now());
+    state.botConfig.lastExecutionAt = executedAt;
+    state.orders.unshift(order);
+    if (state.orders.length > 25000) {
+      state.orders = state.orders.slice(0, 25000);
+    }
+    await persistDb(db);
+    return { order, state };
+  });
 }
 
 export async function updateBotConfig(userId: string, patch: Partial<BotConfig>): Promise<TradingState | null> {
@@ -3124,58 +3709,84 @@ export async function setupKycAuthenticator(
     }
   | { error: string }
 > {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const record = db.usersByEmail[email];
-  const state = hydrateUserState(record.state) as InternalTradingState;
+  const authFeatureEnabled = await ensureGoogleAuthenticatorConfigLoaded();
+  if (!authFeatureEnabled) {
+    return {
+      error: 'Google Authenticator is currently disabled by Platform Administrator.',
+    };
+  }
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const record = db.usersByEmail[email];
+    const state = hydrateUserState(record.state) as InternalTradingState;
 
-  if (!state.kycSecurity) {
-    state.kycSecurity = {};
-  }
-  if (!state.kycSecurity.totpSecret) {
-    state.kycSecurity.totpSecret = generateBase32Secret(20);
-    state.kycSecurity.totpEnabled = false;
-    await persistDb(db);
-  }
-  const secret = state.kycSecurity.totpSecret;
-  return {
-    secret,
-    otpauthUri: buildOtpAuthUri({
+    if (!state.kycSecurity) {
+      state.kycSecurity = {};
+    }
+    if (!state.kycSecurity.totpSecret) {
+      state.kycSecurity.totpSecret = generateBase32Secret(20);
+      state.kycSecurity.totpEnabled = false;
+      await persistDb(db);
+    }
+    const alreadyEnabled = Boolean(state.kycSecurity.totpEnabled);
+    // Never re-expose plaintext TOTP secret after 2FA has already been confirmed
+    const secret = alreadyEnabled ? '' : state.kycSecurity.totpSecret;
+    return {
       secret,
+      otpauthUri: alreadyEnabled
+        ? ''
+        : buildOtpAuthUri({
+            secret,
+            accountEmail: state.user.email,
+            uid: state.user.tradeEngineUid,
+            issuer: 'Trade Engine',
+          }),
       accountEmail: state.user.email,
       uid: state.user.tradeEngineUid,
-      issuer: 'Trade Engine',
-    }),
-    accountEmail: state.user.email,
-    uid: state.user.tradeEngineUid,
-    alreadyEnabled: Boolean(state.kycSecurity.totpEnabled),
-  };
+      alreadyEnabled,
+    };
+  });
 }
 
 export async function confirmKycAuthenticator(
   userId: string,
   totpCode: string
 ): Promise<{ state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state) as InternalTradingState;
-  const secret = state.kycSecurity?.totpSecret;
-  if (!secret) {
-    return { error: 'Please generate your Google Authenticator setup key first.' };
+  const authFeatureEnabled = await ensureGoogleAuthenticatorConfigLoaded();
+  if (!authFeatureEnabled) {
+    return {
+      error: 'Google Authenticator is currently disabled by Platform Administrator.',
+    };
   }
-  if (!verifyTotpCode(secret, totpCode, 1)) {
-    return { error: 'Invalid 6-digit Google Authenticator code. Check your device clock and try again.' };
-  }
-  state.kycSecurity = {
-    ...state.kycSecurity,
-    totpSecret: secret,
-    totpEnabled: true,
-  };
-  state.kyc.authenticatorEnabled = true;
-  await persistDb(db);
-  return { state };
+  return withUserLock(userId, async () => {
+    const totpKey = `totp:${userId}`;
+    const lockErr = checkTrackerLockout(totpFailureTracker, totpKey);
+    if (lockErr) return { error: lockErr };
+
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state) as InternalTradingState;
+    const secret = state.kycSecurity?.totpSecret;
+    if (!secret) {
+      return { error: 'Please generate your Google Authenticator setup key first.' };
+    }
+    if (!verifyTotpCode(secret, totpCode, 1)) {
+      recordTrackerFailure(totpFailureTracker, totpKey, 5);
+      return { error: 'Invalid 6-digit Google Authenticator code. Check your device clock and try again.' };
+    }
+    clearTrackerFailures(totpFailureTracker, totpKey);
+    state.kycSecurity = {
+      ...state.kycSecurity,
+      totpSecret: secret,
+      totpEnabled: true,
+    };
+    state.kyc.authenticatorEnabled = true;
+    await persistDb(db);
+    return { state };
+  });
 }
 
 export async function verifyAndSaveKycWallets(
@@ -3185,58 +3796,116 @@ export async function verifyAndSaveKycWallets(
     totpCode: string;
   }
 ): Promise<{ state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state) as InternalTradingState;
+  const authFeatureEnabled = await ensureGoogleAuthenticatorConfigLoaded();
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state) as InternalTradingState;
 
-  const sec = state.kycSecurity;
-  if (!sec?.totpEnabled || !sec?.totpSecret) {
-    return { error: 'Please link and verify your Google Authenticator app first.' };
-  }
+    const bep20Wallet = (payload.bep20WalletAddress ?? state.kyc.bep20WalletAddress ?? '').trim();
 
-  const bep20Wallet = (payload.bep20WalletAddress ?? state.kyc.bep20WalletAddress ?? '').trim();
+    if (!bep20Wallet) {
+      return {
+        error: 'Enter your BP20 (BEP20) Wallet Address before saving.',
+      };
+    }
+    if (!isValidEvmAddress(bep20Wallet)) {
+      return {
+        error: 'BP20 (BEP20) Wallet Address must be a valid 42-character 0x... BSC/EVM address.',
+      };
+    }
 
-  if (!bep20Wallet) {
-    return {
-      error: 'Enter your BP20 (BEP20) Wallet Address before saving.',
-    };
-  }
-  if (!/^0x[a-fA-F0-9]{40}$/.test(bep20Wallet)) {
-    return {
-      error: 'BP20 (BEP20) Wallet Address must be a valid 42-character 0x... BSC/EVM address.',
-    };
-  }
+    if (authFeatureEnabled) {
+      const totpKey = `totp:${userId}`;
+      const lockErr = checkTrackerLockout(totpFailureTracker, totpKey);
+      if (lockErr) return { error: lockErr };
 
-  if (!verifyTotpCode(sec.totpSecret, payload.totpCode, 1)) {
-    return { error: 'Invalid 6-digit Google Authenticator OTP code.' };
-  }
+      const sec = state.kycSecurity;
+      if (!sec?.totpEnabled || !sec?.totpSecret) {
+        return { error: 'Please link and verify your Google Authenticator app first.' };
+      }
+      if (!verifyTotpCode(sec.totpSecret, payload.totpCode, 1)) {
+        recordTrackerFailure(totpFailureTracker, totpKey, 5);
+        return { error: 'Invalid 6-digit Google Authenticator OTP code.' };
+      }
+      clearTrackerFailures(totpFailureTracker, totpKey);
+      state.kyc.authenticatorEnabled = true;
+    }
 
-  const nowIso = new Date().toISOString();
-  state.kyc.bep20WalletAddress = bep20Wallet;
-  state.kyc.walletUpdatedAt = nowIso;
-  state.kyc.authenticatorEnabled = true;
+    const normalizedWallet = normalizeEvmAddress(bep20Wallet);
+    const nowIso = new Date().toISOString();
+    state.kyc.bep20WalletAddress = normalizedWallet;
+    state.kyc.walletUpdatedAt = nowIso;
 
-  await persistDb(db);
-  return { state };
+    for (const entry of state.levelCommissions || []) {
+      if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
+        entry.payoutWalletAddress = normalizedWallet;
+      }
+    }
+
+    await persistDb(db);
+    return { state };
+  });
 }
 
 export async function claimReward(userId: string, rewardId: string): Promise<{ state: TradingState } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = db.usersByEmail[email].state;
-  const reward = state.rewards.find((r) => r.id === rewardId);
-  if (!reward) return { error: 'Reward not found.' };
-  if (reward.claimed) return { error: 'Reward already claimed.' };
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
-  reward.claimed = true;
-  const usdt = state.wallets.find((w) => w.asset === 'USDT');
-  if (usdt) {
-    usdt.free = Number((usdt.free + reward.rewardUsd).toFixed(2));
-  }
-  await persistDb(db);
-  return { state };
+    if (state.user.role === 'SUPER_ADMIN' || state.user.tradeEngineUid === SUPER_ADMIN_UID) {
+      return { error: 'Root Super Admin account cannot claim member rewards.' };
+    }
+
+    const reward = state.rewards.find((r) => r.id === rewardId);
+    if (!reward) return { error: 'Reward not found.' };
+    if (reward.claimed) return { error: 'Reward already claimed.' };
+
+    const filledOrdersCount = state.orders.filter((o) => o.status === 'FILLED').length;
+    const aiBotOrdersCount = state.orders.filter(
+      (o) => o.status === 'FILLED' && o.source === 'AI_BOT'
+    ).length;
+
+    if (reward.id === 'rew-2' && filledOrdersCount < 5) {
+      return {
+        error: `Requirement not met: execute at least 5 FILLED Spot or AI orders first (${filledOrdersCount}/5 completed).`,
+      };
+    }
+    if (
+      reward.id === 'rew-3' &&
+      (state.botConfig.activePairs.length < 5 || aiBotOrdersCount < 1)
+    ) {
+      return {
+        error: 'Requirement not met: activate Multi-Pair AI Bot across 5+ pairs and execute at least 1 AI Bot cycle first.',
+      };
+    }
+
+    reward.claimed = true;
+    const usdt = state.wallets.find((w) => w.asset === 'USDT');
+    if (usdt) {
+      usdt.free = Number((usdt.free + reward.rewardUsd).toFixed(2));
+    }
+    state.walletTransactions.unshift({
+      id: `wtx-${crypto.randomUUID()}`,
+      txNumber: generateOrderNumber('RWD'),
+      action: 'DEPOSIT',
+      gateway: 'REWARD_HUB',
+      asset: 'USDT',
+      networkOrMethod: reward.title,
+      amount: reward.rewardUsd,
+      fee: 0,
+      netAmount: reward.rewardUsd,
+      destinationAddress: state.user.tradeEngineUid,
+      txHashOrRef: reward.id.toUpperCase(),
+      status: 'COMPLETED',
+      createdAt: new Date().toISOString(),
+    });
+    await persistDb(db);
+    return { state };
+  });
 }
 
 export async function createApiKey(
@@ -3309,61 +3978,43 @@ export async function walletTransfer(
     destinationAddress?: string;
   }
 ): Promise<{ state: TradingState; transaction: WalletTransaction } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const state = hydrateUserState(db.usersByEmail[email].state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const state = hydrateUserState(db.usersByEmail[email].state);
 
-  const cleanAsset = (payload.asset || '').trim().toUpperCase();
-  if (!/^[A-Z0-9]{2,10}$/.test(cleanAsset)) {
-    return { error: 'Invalid asset symbol.' };
-  }
-  const amount = Number(payload.amount);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    return { error: 'Amount must be greater than zero.' };
-  }
-  if (amount > 1_000_000) {
-    return { error: 'Maximum single wallet transfer limit is 1,000,000 units.' };
-  }
+    const cleanAsset = (payload.asset || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{2,10}$/.test(cleanAsset)) {
+      return { error: 'Invalid asset symbol.' };
+    }
+    const amount = Number(payload.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { error: 'Amount must be greater than zero.' };
+    }
+    if (amount > 1_000_000) {
+      return { error: 'Maximum single wallet transfer limit is 1,000,000 units.' };
+    }
 
-  let wallet = state.wallets.find((w) => w.asset === cleanAsset);
-  if (!wallet) {
-    const ticker = getTicker(`${cleanAsset}USDT`);
-    wallet = {
-      asset: cleanAsset,
-      name: ticker?.name || cleanAsset,
-      free: 0,
-      locked: 0,
-      avgBuyPrice: cleanAsset === 'USDC' ? 1 : ticker?.price || 1,
-    };
-    state.wallets.push(wallet);
-  }
-
-  const gateway = (payload.gateway || cleanAsset).toUpperCase();
-  const normalizedNetwork = (payload.network || '').trim().toUpperCase();
-  const networkOrMethod = normalizedNetwork || 'BEP20';
-
-  // Enforce USDT BEP20 ONLY for both deposits and withdrawals across the entire system
-  if (cleanAsset !== 'USDT') {
-    return {
-      error:
-        'Only USDT (BEP20) mode is currently enabled for deposits and withdrawals. All other assets and payment gateways are temporarily disabled.',
-    };
-  }
-  if (payload.action === 'DEPOSIT') {
-    if (gateway !== 'USDT' && gateway !== 'CRYPTO') {
+    if (cleanAsset !== 'USDT') {
       return {
         error:
-          'All payment gateways except USDT (BEP20) are temporarily disabled. Please use USDT on BNB Smart Chain (BEP20).',
+          'Only USDT (BEP20) mode is currently enabled for deposits and withdrawals. All other assets and payment gateways are temporarily disabled.',
       };
     }
-    if (normalizedNetwork && normalizedNetwork !== 'BEP20') {
+
+    const gateway = (payload.gateway || cleanAsset).toUpperCase();
+    const normalizedNetwork = (payload.network || '').trim().toUpperCase();
+    const networkOrMethod = normalizedNetwork || 'BEP20';
+
+    // Block unverified self-service deposits — deposits MUST be verified on-chain via BEP20 TxHash
+    if (payload.action === 'DEPOSIT') {
       return {
         error:
-          'Only USDT BEP20 (BNB Smart Chain) deposits are currently enabled. Other networks are temporarily disabled.',
+          'Direct unverified deposits are blocked for security. Send USDT (BEP20) to the Company Deposit Address and submit your BNB Smart Chain TxHash for on-chain verification.',
       };
     }
-  } else {
+
     if (gateway !== 'CRYPTO' && gateway !== 'USDT') {
       return {
         error:
@@ -3376,70 +4027,42 @@ export async function walletTransfer(
           'Only USDT BEP20 (BNB Smart Chain) mode is available for withdrawals. Other networks are temporarily disabled.',
       };
     }
-  }
 
-  let fee = 0;
-  let destinationAddress = payload.destinationAddress?.trim() || '';
-
-  if (payload.action === 'DEPOSIT') {
-    const addrMatch = state.depositAddresses.find(
-      (d) => d.asset === 'USDT' && d.network === 'BEP20'
-    );
-    if (!destinationAddress) {
-      destinationAddress = addrMatch?.address || `USDT-BEP20-${state.user.tradeEngineUid}`;
+    const wallet = state.wallets.find((w) => w.asset === cleanAsset);
+    if (!wallet) {
+      return { error: `Insufficient ${cleanAsset} balance.` };
     }
-    const netCredit = Math.max(0, Number((amount - fee).toFixed(6)));
-    wallet.free = Number((wallet.free + netCredit).toFixed(6));
 
-    const tx: WalletTransaction = {
-      id: `wtx-${crypto.randomUUID()}`,
-      txNumber: generateOrderNumber('TX'),
-      action: 'DEPOSIT',
-      gateway: 'USDT',
-      asset: 'USDT',
-      networkOrMethod: 'BEP20',
-      amount,
-      fee,
-      netAmount: netCredit,
-      destinationAddress,
-      txHashOrRef: `0x${crypto.randomBytes(20).toString('hex')}`,
-      status: 'COMPLETED',
-      createdAt: new Date().toISOString(),
-    };
-    state.walletTransactions.unshift(tx);
-    await persistDb(db);
-    return { state, transaction: tx };
-  }
+    // WITHDRAWAL — Active Smart Yield Returns plan is mandatory for EVERY ID across the system
+    if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
+      const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
+      const pendingComm = Number((state.networkStats.pendingLevelCommissionUsdt || 0).toFixed(2));
+      return {
+        error:
+          pendingComm > 0
+            ? `Withdrawals are locked because your Smart Yield Returns plan is inactive. Reinvest at least ${minRequired.toFixed(2)} USDT in Smart Yield Returns to reactivate your ID, release your ${pendingComm.toFixed(2)} USDT pending commissions, and unlock withdrawals.`
+            : `Withdrawals are locked because your ID does not have an active Smart Yield Returns plan. Reinvest at least ${minRequired.toFixed(2)} USDT in Smart Yield Returns to reactivate your ID and unlock withdrawals.`,
+      };
+    }
 
-  // WITHDRAWAL — Active Smart Yield Returns plan is mandatory for EVERY ID across the system
-  if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
-    const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
-    const pendingComm = Number((state.networkStats.pendingLevelCommissionUsdt || 0).toFixed(2));
-    return {
-      error:
-        pendingComm > 0
-          ? `Withdrawals are locked because your Smart Yield Returns plan is inactive. Reinvest at least ${minRequired.toFixed(2)} USDT in Smart Yield Returns to reactivate your ID, release your ${pendingComm.toFixed(2)} USDT pending commissions, and unlock withdrawals.`
-          : `Withdrawals are locked because your ID does not have an active Smart Yield Returns plan. Reinvest at least ${minRequired.toFixed(2)} USDT in Smart Yield Returns to reactivate your ID and unlock withdrawals.`,
-    };
-  }
+    const rawDest = (payload.destinationAddress || '').trim();
+    if (!rawDest || !isValidEvmAddress(rawDest)) {
+      return { error: 'Please enter a valid 42-character 0x... USDT (BEP20) destination address.' };
+    }
+    const destinationAddress = normalizeEvmAddress(rawDest);
 
-  if (!destinationAddress) {
-    return { error: 'Please enter a valid destination USDT (BEP20) wallet address.' };
-  }
+    const fee = 1.0;
 
-  fee = 1.0;
+    if (amount <= fee) {
+      return { error: `Withdrawal amount must exceed the gateway/network fee (${fee} ${cleanAsset}).` };
+    }
+    if (wallet.free < amount) {
+      return { error: `Insufficient ${cleanAsset} balance. Available: ${wallet.free.toFixed(6)} ${cleanAsset}.` };
+    }
 
-  if (amount <= fee) {
-    return { error: `Withdrawal amount must exceed the gateway/network fee (${fee} ${cleanAsset}).` };
-  }
-  if (wallet.free < amount) {
-    return { error: `Insufficient ${cleanAsset} balance. Available: ${wallet.free.toFixed(6)} ${cleanAsset}.` };
-  }
+    wallet.free = Number((wallet.free - amount).toFixed(6));
+    const netAmount = Number((amount - fee).toFixed(6));
 
-  wallet.free = Number((wallet.free - amount).toFixed(6));
-  const netAmount = Number((amount - fee).toFixed(6));
-
-  if (cleanAsset === 'USDT') {
     const pool = Math.max(0, Number(state.networkStats.settledWithdrawablePoolUsdt) || 0);
     if (pool > 0) {
       const deductedVolume = Number(Math.min(amount, pool).toFixed(2));
@@ -3450,31 +4073,31 @@ export async function walletTransfer(
         ((state.networkStats.withdrawnPrincipalUsdt || 0) + deductedVolume).toFixed(2)
       );
     }
-  }
 
-  const tx: WalletTransaction = {
-    id: `wtx-${crypto.randomUUID()}`,
-    txNumber: generateOrderNumber('TX'),
-    action: 'WITHDRAW',
-    gateway,
-    asset: cleanAsset,
-    networkOrMethod,
-    amount,
-    fee,
-    netAmount,
-    destinationAddress,
-    txHashOrRef:
-      gateway === 'CRYPTO'
-        ? `0x${crypto.randomBytes(20).toString('hex')}`
-        : `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
-    status: 'COMPLETED',
-    createdAt: new Date().toISOString(),
-  };
+    const tx: WalletTransaction = {
+      id: `wtx-${crypto.randomUUID()}`,
+      txNumber: generateOrderNumber('TX'),
+      action: 'WITHDRAW',
+      gateway,
+      asset: cleanAsset,
+      networkOrMethod,
+      amount,
+      fee,
+      netAmount,
+      destinationAddress,
+      txHashOrRef:
+        gateway === 'CRYPTO'
+          ? `0x${crypto.randomBytes(20).toString('hex')}`
+          : `WD-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+      status: 'COMPLETED',
+      createdAt: new Date().toISOString(),
+    };
 
-  state.walletTransactions.unshift(tx);
-  syncAllNetworkMetrics(db);
-  await persistDb(db);
-  return { state, transaction: tx };
+    state.walletTransactions.unshift(tx);
+    syncAllNetworkMetrics(db);
+    await persistDb(db);
+    return { state, transaction: tx };
+  });
 }
 
 /* ========================= FIXED RETURNS BUSINESS PLAN & NETWORK ENGINE ========================= */
@@ -4243,133 +4866,135 @@ export async function investInFixedPlan(
     }
   | { error: string }
 > {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const record = db.usersByEmail[email];
-  if (!record) return { error: 'Account not found.' };
-  const state = hydrateUserState(record.state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const record = db.usersByEmail[email];
+    if (!record) return { error: 'Account not found.' };
+    const state = hydrateUserState(record.state);
 
-  const plan = FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === Number(payload.cycleDays));
-  if (!plan) return { error: 'Unsupported fixed return cycle.' };
+    const plan = FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === Number(payload.cycleDays));
+    if (!plan) return { error: 'Unsupported fixed return cycle.' };
 
-  if (!isCycleUnlockedForUser(plan.cycleDays, state.fixedInvestments)) {
-    const unlockStatus = getCycleUnlockStatus(state.fixedInvestments);
-    if (plan.cycleDays === 14 && !unlockStatus.unlocked14) {
+    if (!isCycleUnlockedForUser(plan.cycleDays, state.fixedInvestments)) {
+      const unlockStatus = getCycleUnlockStatus(state.fixedInvestments);
+      if (plan.cycleDays === 14 && !unlockStatus.unlocked14) {
+        return {
+          error:
+            '14-Day cycle is currently locked. Complete at least one 56-Day or 28-Day cycle first to unlock 14 Days.',
+        };
+      }
+      if (plan.cycleDays === 7 && !unlockStatus.unlocked7) {
+        return {
+          error:
+            '7-Day cycle is currently locked. Complete a 56-Day or 28-Day cycle and then finish a 14-Day cycle to unlock 7 Days.',
+        };
+      }
+    }
+
+    const token: 'USDT' = 'USDT';
+    const principal = Number(payload.amountUsdt);
+    const highestPreviousPrincipal = getHighestPreviousInvestmentUsdt(state.fixedInvestments);
+    const minRequiredUsdt = getMinRequiredSmartYieldUsdt(state.fixedInvestments, plan.minInvestmentUsdt);
+
+    if (!Number.isFinite(principal) || principal < plan.minInvestmentUsdt) {
       return {
-        error:
-          '14-Day cycle is currently locked. Complete at least one 56-Day or 28-Day cycle first to unlock 14 Days.',
+        error: `Minimum investment for ${formatCycleDurationLabel(plan.cycleDays, 'full')} cycle is ${plan.minInvestmentUsdt} USDT.`,
       };
     }
-    if (plan.cycleDays === 7 && !unlockStatus.unlocked7) {
+    if (highestPreviousPrincipal > 0 && principal < minRequiredUsdt) {
       return {
-        error:
-          '7-Day cycle is currently locked. Complete a 56-Day or 28-Day cycle and then finish a 14-Day cycle to unlock 7 Days.',
+        error: `Reinvestment amount cannot be lower than your previous Smart Yield Returns investment (${highestPreviousPrincipal.toFixed(2)} USDT). Your next investment must be equal to or greater than ${minRequiredUsdt.toFixed(2)} USDT.`,
       };
     }
-  }
+    if (principal > 1_000_000) {
+      return { error: 'Maximum single Smart Yield Returns cycle allocation is 1,000,000 USDT.' };
+    }
 
-  const token: 'USDT' = 'USDT';
-  const principal = Number(payload.amountUsdt);
-  const highestPreviousPrincipal = getHighestPreviousInvestmentUsdt(state.fixedInvestments);
-  const minRequiredUsdt = getMinRequiredSmartYieldUsdt(state.fixedInvestments, plan.minInvestmentUsdt);
+    const wallet = state.wallets.find((w) => w.asset === 'USDT');
+    if (!wallet || wallet.free < principal) {
+      return {
+        error: `Insufficient USDT balance. Available: ${(wallet?.free ?? 0).toFixed(2)} USDT.`,
+      };
+    }
 
-  if (!Number.isFinite(principal) || principal < plan.minInvestmentUsdt) {
-    return {
-      error: `Minimum investment for ${formatCycleDurationLabel(plan.cycleDays, 'full')} cycle is ${plan.minInvestmentUsdt} USDT.`,
+    wallet.free = Number((wallet.free - principal).toFixed(4));
+
+    const effectiveRoiPct = getCappedCycleRoiPct(plan.cycleDays, plan.roiPct + plan.bonusPct);
+    const grossProfit = Number(((principal * effectiveRoiPct) / 100).toFixed(2));
+    const grossReturnUsdt = Number((principal + grossProfit).toFixed(2));
+    const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
+      ? state.businessPlanAdmin.adminDeductionPct
+      : 0;
+    const adminFeeUsdt = Number(((grossProfit * adminFeePct) / 100).toFixed(2));
+    const netReturnUsdt = Number((grossReturnUsdt - adminFeeUsdt).toFixed(2));
+
+    const verifiedOriginWallet = normalizeEvmAddress(state.verifiedOriginBep20Wallet);
+    const kycBep20Wallet = normalizeEvmAddress(state.kyc.bep20WalletAddress);
+    const originWalletSource: 'ONCHAIN_DEPOSIT' | 'KYC_BEP20' | 'FALLBACK' = verifiedOriginWallet
+      ? 'ONCHAIN_DEPOSIT'
+      : kycBep20Wallet
+      ? 'KYC_BEP20'
+      : 'FALLBACK';
+
+    const initiatorWalletAddress =
+      verifiedOriginWallet ||
+      kycBep20Wallet ||
+      state.kyc.selfCryptoWalletAddress?.trim() ||
+      state.depositAddresses.find((d) => d.asset === 'USDT' && (d.network === 'BEP20' || d.network === 'ERC20'))?.address ||
+      state.depositAddresses.find((d) => d.asset === 'USDT')?.address ||
+      `0x${deterministicHash(`${state.user.id}:evm`, 40, '0123456789abcdef')}`;
+
+    const now = new Date();
+    const maturesAt = new Date(now.getTime() + getCycleDurationMs(plan.cycleDays));
+    const contractNumber = generateOrderNumber('SYR');
+
+    const order: FixedInvestmentOrder = {
+      id: `finv-${crypto.randomUUID()}`,
+      contractNumber,
+      cycleDays: plan.cycleDays,
+      token,
+      principalUsdt: Number(principal.toFixed(2)),
+      roiPct: effectiveRoiPct,
+      grossReturnUsdt,
+      adminFeePct,
+      netReturnUsdt,
+      initiatorWalletAddress,
+      originDepositWalletAddress: verifiedOriginWallet || kycBep20Wallet || initiatorWalletAddress,
+      originDepositTxHash: state.verifiedOriginDepositTxHash,
+      originWalletSource,
+      smartContractAddress: `0x7a9e${deterministicHash(`syr:${contractNumber}`, 36, '0123456789abcdef')}`,
+      status: 'ACTIVE',
+      startedAt: now.toISOString(),
+      maturesAt: maturesAt.toISOString(),
+      commissionDistributed: false,
+      payoutStatus: 'PENDING_MATURITY',
     };
-  }
-  if (highestPreviousPrincipal > 0 && principal < minRequiredUsdt) {
+
+    state.fixedInvestments.unshift(order);
+    state.botConfig.enabled = true;
+
+    // User is now active in Smart Yield Returns — auto-release any pending held team commissions!
+    const released = releasePendingCommissionsOnActivation(state, now.toISOString());
+
+    syncCycleTradingOrdersForUser(state, now.getTime());
+    syncAllNetworkMetrics(db);
+    // Instant 12-level ROI-on-ROI distribution on investment across all timeframes
+    distributeUplineLevelCommissions(db, record, order);
+    syncAllNetworkMetrics(db);
+    await persistDb(db);
+    // Fire instant automatic BEP20 Level-Wise ROI-on-ROI payout worker in the background
+    void runAutoOnChainLevelRoiPayoutWorker().catch((err) => {
+      console.error('Instant Level ROI auto-payout worker error:', err);
+    });
     return {
-      error: `Reinvestment amount cannot be lower than your previous Smart Yield Returns investment (${highestPreviousPrincipal.toFixed(2)} USDT). Your next investment must be equal to or greater than ${minRequiredUsdt.toFixed(2)} USDT.`,
+      state,
+      order,
+      releasedPendingCommissionsUsdt: released.releasedUsdt,
+      releasedPendingCommissionsCount: released.releasedCount,
     };
-  }
-  if (principal > 1_000_000) {
-    return { error: 'Maximum single Smart Yield Returns cycle allocation is 1,000,000 USDT.' };
-  }
-
-  const wallet = state.wallets.find((w) => w.asset === 'USDT');
-  if (!wallet || wallet.free < principal) {
-    return {
-      error: `Insufficient USDT balance. Available: ${(wallet?.free ?? 0).toFixed(2)} USDT.`,
-    };
-  }
-
-  wallet.free = Number((wallet.free - principal).toFixed(4));
-
-  const effectiveRoiPct = getCappedCycleRoiPct(plan.cycleDays, plan.roiPct + plan.bonusPct);
-  const grossProfit = Number(((principal * effectiveRoiPct) / 100).toFixed(2));
-  const grossReturnUsdt = Number((principal + grossProfit).toFixed(2));
-  const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
-    ? state.businessPlanAdmin.adminDeductionPct
-    : 0;
-  const adminFeeUsdt = Number(((grossProfit * adminFeePct) / 100).toFixed(2));
-  const netReturnUsdt = Number((grossReturnUsdt - adminFeeUsdt).toFixed(2));
-
-  const verifiedOriginWallet = normalizeEvmAddress(state.verifiedOriginBep20Wallet);
-  const kycBep20Wallet = normalizeEvmAddress(state.kyc.bep20WalletAddress);
-  const originWalletSource: 'ONCHAIN_DEPOSIT' | 'KYC_BEP20' | 'FALLBACK' = verifiedOriginWallet
-    ? 'ONCHAIN_DEPOSIT'
-    : kycBep20Wallet
-    ? 'KYC_BEP20'
-    : 'FALLBACK';
-
-  const initiatorWalletAddress =
-    verifiedOriginWallet ||
-    kycBep20Wallet ||
-    state.kyc.selfCryptoWalletAddress?.trim() ||
-    state.depositAddresses.find((d) => d.asset === 'USDT' && (d.network === 'BEP20' || d.network === 'ERC20'))?.address ||
-    state.depositAddresses.find((d) => d.asset === 'USDT')?.address ||
-    `0x${deterministicHash(`${state.user.id}:evm`, 40, '0123456789abcdef')}`;
-
-  const now = new Date();
-  const maturesAt = new Date(now.getTime() + getCycleDurationMs(plan.cycleDays));
-  const contractNumber = generateOrderNumber('SYR');
-
-  const order: FixedInvestmentOrder = {
-    id: `finv-${crypto.randomUUID()}`,
-    contractNumber,
-    cycleDays: plan.cycleDays,
-    token,
-    principalUsdt: Number(principal.toFixed(2)),
-    roiPct: effectiveRoiPct,
-    grossReturnUsdt,
-    adminFeePct,
-    netReturnUsdt,
-    initiatorWalletAddress,
-    originDepositWalletAddress: verifiedOriginWallet || kycBep20Wallet || initiatorWalletAddress,
-    originDepositTxHash: state.verifiedOriginDepositTxHash,
-    originWalletSource,
-    smartContractAddress: `0x7a9e${deterministicHash(`syr:${contractNumber}`, 36, '0123456789abcdef')}`,
-    status: 'ACTIVE',
-    startedAt: now.toISOString(),
-    maturesAt: maturesAt.toISOString(),
-    commissionDistributed: false,
-    payoutStatus: 'PENDING_MATURITY',
-  };
-
-  state.fixedInvestments.unshift(order);
-  state.botConfig.enabled = true;
-
-  // User is now active in Smart Yield Returns — auto-release any pending held team commissions!
-  const released = releasePendingCommissionsOnActivation(state, now.toISOString());
-
-  syncCycleTradingOrdersForUser(state, now.getTime());
-  syncAllNetworkMetrics(db);
-  // Instant 12-level ROI-on-ROI distribution on investment across all timeframes
-  distributeUplineLevelCommissions(db, record, order);
-  syncAllNetworkMetrics(db);
-  await persistDb(db);
-  // Fire instant automatic BEP20 Level-Wise ROI-on-ROI payout worker in the background
-  void runAutoOnChainLevelRoiPayoutWorker().catch((err) => {
-    console.error('Instant Level ROI auto-payout worker error:', err);
   });
-  return {
-    state,
-    order,
-    releasedPendingCommissionsUsdt: released.releasedUsdt,
-    releasedPendingCommissionsCount: released.releasedCount,
-  };
 }
 
 export async function getBep20WalletBalances(rawAddress: string): Promise<
@@ -4419,205 +5044,213 @@ export async function investInFixedPlanFromOnChainDeposit(
     }
   | { error: string; pendingConfirmations?: boolean }
 > {
-  const config = await ensureBscTreasuryConfigLoaded();
-  const companyAddr = normalizeEvmAddress(config.companyDepositAddress);
-  if (!config.enabled || !companyAddr) {
-    return {
-      error:
-        'Real Company BEP20 Deposit Address is not configured yet. Ask Super Admin to configure it in Admin Back Office -> BSC Treasury & T-1 Payouts.',
-    };
-  }
-
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email || !db.usersByEmail[email]) {
-    return { error: 'Account not found.' };
-  }
-  const record = db.usersByEmail[email];
-
   const cleanTxHash = (payload.txHash || '').trim().toLowerCase();
   if (!/^0x[0-9a-f]{64}$/.test(cleanTxHash)) {
     return { error: 'Please provide a valid 66-character BNB Smart Chain TxHash (starting with 0x).' };
   }
+  if (inFlightTxHashes.has(cleanTxHash)) {
+    return { error: 'This transaction is currently being verified. Please wait a moment.' };
+  }
+  inFlightTxHashes.add(cleanTxHash);
+  try {
+    return await withUserLock(userId, async () => {
+      const config = await ensureBscTreasuryConfigLoaded();
+      const companyAddr = normalizeEvmAddress(config.companyDepositAddress);
+      if (!config.enabled || !companyAddr) {
+        return {
+          error:
+            'Real Company BEP20 Deposit Address is not configured yet. Ask Super Admin to configure it in Admin Back Office -> BSC Treasury & T-1 Payouts.',
+        };
+      }
 
-  const plan = FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === Number(payload.cycleDays));
-  if (!plan) return { error: 'Unsupported fixed return cycle.' };
+      const db = await ensureDbLoaded(isCloudSqlConfigured());
+      const email = db.emailById[userId];
+      if (!email || !db.usersByEmail[email]) {
+        return { error: 'Account not found.' };
+      }
+      const record = db.usersByEmail[email];
 
-  // Global replay / double-credit protection across all accounts
-  for (const rec of Object.values(db.usersByEmail)) {
-    const dupTx = (rec.state.walletTransactions || []).find(
-      (tx) => tx.txHashOrRef && tx.txHashOrRef.toLowerCase() === cleanTxHash
-    );
-    if (dupTx) {
-      return {
-        error: `Transaction ${cleanTxHash.slice(0, 14)}... has already been verified and processed (${dupTx.txNumber}).`,
+      const plan = FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === Number(payload.cycleDays));
+      if (!plan) return { error: 'Unsupported fixed return cycle.' };
+
+      // Global replay / double-credit protection across all accounts
+      for (const rec of Object.values(db.usersByEmail)) {
+        const dupTx = (rec.state.walletTransactions || []).find(
+          (tx) => tx.txHashOrRef && tx.txHashOrRef.toLowerCase() === cleanTxHash
+        );
+        if (dupTx) {
+          return {
+            error: `Transaction ${cleanTxHash.slice(0, 14)}... has already been verified and processed (${dupTx.txNumber}).`,
+          };
+        }
+        const dupOrder = (rec.state.fixedInvestments || []).find(
+          (inv) => inv.originDepositTxHash && inv.originDepositTxHash.toLowerCase() === cleanTxHash
+        );
+        if (dupOrder) {
+          return {
+            error: `Transaction ${cleanTxHash.slice(0, 14)}... is already linked to contract ${dupOrder.contractNumber}.`,
+          };
+        }
+      }
+
+      const verification = await verifyBep20UsdtTransferOnChain(config, cleanTxHash, companyAddr, 5);
+      if (!verification.ok) {
+        const isPending = /not found on BNB Smart Chain yet|confirmation\(s\)\. Waiting/i.test(
+          verification.error
+        );
+        return { error: verification.error, pendingConfirmations: isPending };
+      }
+
+      const { fromAddress, toAddress, amountUsdt, blockNumber, confirmations, txHash, explorerUrl } =
+        verification.data;
+
+      const state = hydrateUserState(record.state);
+      const now = new Date();
+      const nowIso = now.toISOString();
+
+      // Always auto-save the exact connected / deposit wallet address as Profile Withdrawal & Auto-Return address
+      state.verifiedOriginBep20Wallet = fromAddress;
+      state.verifiedOriginDepositTxHash = txHash;
+      state.kyc.bep20WalletAddress = fromAddress;
+      state.kyc.selfCryptoWalletAddress = fromAddress;
+      state.kyc.selfCryptoNetwork = 'BEP20';
+      state.kyc.walletUpdatedAt = nowIso;
+
+      for (const entry of state.levelCommissions || []) {
+        if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
+          entry.payoutWalletAddress = fromAddress;
+        }
+      }
+
+      const depositTx: WalletTransaction = {
+        id: `wtx-${crypto.randomUUID()}`,
+        txNumber: generateOrderNumber('BSC'),
+        action: 'DEPOSIT',
+        gateway: 'USDT_BEP20_ONCHAIN',
+        asset: 'USDT',
+        networkOrMethod:
+          config.network === 'BSC_TESTNET'
+            ? 'BSC Testnet (BEP20 Wealth Plan Direct)'
+            : 'BNB Smart Chain (BEP20 Wealth Plan Direct)',
+        amount: amountUsdt,
+        fee: 0,
+        netAmount: amountUsdt,
+        destinationAddress: toAddress,
+        senderWalletAddress: fromAddress,
+        txHashOrRef: txHash,
+        onChainVerified: true,
+        onChainBlockNumber: blockNumber,
+        onChainConfirmations: confirmations,
+        status: 'COMPLETED',
+        createdAt: nowIso,
       };
-    }
-    const dupOrder = (rec.state.fixedInvestments || []).find(
-      (inv) => inv.originDepositTxHash && inv.originDepositTxHash.toLowerCase() === cleanTxHash
-    );
-    if (dupOrder) {
-      return {
-        error: `Transaction ${cleanTxHash.slice(0, 14)}... is already linked to contract ${dupOrder.contractNumber}.`,
+      state.walletTransactions.unshift(depositTx);
+
+      let wallet = state.wallets.find((w) => w.asset === 'USDT');
+      if (!wallet) {
+        wallet = { asset: 'USDT', name: 'Tether USD', free: 0, locked: 0, avgBuyPrice: 1 };
+        state.wallets.push(wallet);
+      }
+
+      // Validate cycle unlock & Equal-or-Higher floor before locking into Smart Yield Returns
+      const highestPreviousPrincipal = getHighestPreviousInvestmentUsdt(state.fixedInvestments);
+      const minRequiredUsdt = getMinRequiredSmartYieldUsdt(state.fixedInvestments, plan.minInvestmentUsdt);
+      const cycleUnlocked = isCycleUnlockedForUser(plan.cycleDays, state.fixedInvestments);
+
+      if (!cycleUnlocked || amountUsdt < minRequiredUsdt || amountUsdt > 1_000_000) {
+        // Credit verified USDT safely to Spot Wallet so on-chain deposit is never lost
+        wallet.free = Number((wallet.free + amountUsdt).toFixed(6));
+        record.state = state;
+        await persistDb(db);
+
+        const warning = !cycleUnlocked
+          ? `Verified +${amountUsdt.toFixed(2)} USDT deposit & saved ${fromAddress} to Profile, and credited funds to your Spot USDT Wallet because the ${plan.cycleDays}-Day cycle is currently locked.`
+          : `Verified +${amountUsdt.toFixed(2)} USDT deposit & saved ${fromAddress} to Profile, and credited funds to your Spot USDT Wallet because the Smart Yield minimum is ${minRequiredUsdt.toFixed(2)} USDT${highestPreviousPrincipal > 0 ? ` (previous highest: ${highestPreviousPrincipal.toFixed(2)} USDT)` : ''}.`;
+
+        return {
+          state,
+          order: null,
+          transaction: depositTx,
+          capturedOriginWallet: fromAddress,
+          creditedUsdt: amountUsdt,
+          confirmations,
+          explorerUrl,
+          releasedPendingCommissionsUsdt: 0,
+          releasedPendingCommissionsCount: 0,
+          warning,
+        };
+      }
+
+      const principal = Number(amountUsdt.toFixed(2));
+      const effectiveRoiPct = getCappedCycleRoiPct(plan.cycleDays, plan.roiPct + plan.bonusPct);
+      const grossProfit = Number(((principal * effectiveRoiPct) / 100).toFixed(2));
+      const grossReturnUsdt = Number((principal + grossProfit).toFixed(2));
+      const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
+        ? state.businessPlanAdmin.adminDeductionPct
+        : 0;
+      const adminFeeUsdt = Number(((grossProfit * adminFeePct) / 100).toFixed(2));
+      const netReturnUsdt = Number((grossReturnUsdt - adminFeeUsdt).toFixed(2));
+
+      const maturesAt = new Date(now.getTime() + getCycleDurationMs(plan.cycleDays));
+      const contractNumber = generateOrderNumber('SYR');
+
+      const order: FixedInvestmentOrder = {
+        id: `finv-${crypto.randomUUID()}`,
+        contractNumber,
+        cycleDays: plan.cycleDays,
+        token: 'USDT',
+        principalUsdt: principal,
+        roiPct: effectiveRoiPct,
+        grossReturnUsdt,
+        adminFeePct,
+        netReturnUsdt,
+        initiatorWalletAddress: fromAddress,
+        originDepositWalletAddress: fromAddress,
+        originDepositTxHash: txHash,
+        originWalletSource: 'ONCHAIN_DEPOSIT',
+        smartContractAddress: `0x7a9e${deterministicHash(`syr:${contractNumber}`, 36, '0123456789abcdef')}`,
+        status: 'ACTIVE',
+        startedAt: nowIso,
+        maturesAt: maturesAt.toISOString(),
+        commissionDistributed: false,
+        payoutStatus: 'PENDING_MATURITY',
       };
-    }
+
+      state.fixedInvestments.unshift(order);
+      state.botConfig.enabled = true;
+
+      const dust = Number((amountUsdt - principal).toFixed(6));
+      if (dust > 0) {
+        wallet.free = Number((wallet.free + dust).toFixed(6));
+      }
+
+      const released = releasePendingCommissionsOnActivation(state, nowIso);
+      syncCycleTradingOrdersForUser(state, now.getTime());
+      syncAllNetworkMetrics(db);
+      distributeUplineLevelCommissions(db, record, order);
+      syncAllNetworkMetrics(db);
+      record.state = state;
+      await persistDb(db);
+
+      void runAutoOnChainLevelRoiPayoutWorker().catch((err) => {
+        console.error('Instant Level ROI auto-payout worker error:', err);
+      });
+
+      return {
+        state,
+        order,
+        transaction: depositTx,
+        capturedOriginWallet: fromAddress,
+        creditedUsdt: amountUsdt,
+        confirmations,
+        explorerUrl,
+        releasedPendingCommissionsUsdt: released.releasedUsdt,
+        releasedPendingCommissionsCount: released.releasedCount,
+      };
+    });
+  } finally {
+    inFlightTxHashes.delete(cleanTxHash);
   }
-
-  const verification = await verifyBep20UsdtTransferOnChain(config, cleanTxHash, companyAddr, 5);
-  if (!verification.ok) {
-    const isPending = /not found on BNB Smart Chain yet|confirmation\(s\)\. Waiting/i.test(
-      verification.error
-    );
-    return { error: verification.error, pendingConfirmations: isPending };
-  }
-
-  const { fromAddress, toAddress, amountUsdt, blockNumber, confirmations, txHash, explorerUrl } =
-    verification.data;
-
-  const state = hydrateUserState(record.state);
-  const now = new Date();
-  const nowIso = now.toISOString();
-
-  // Always auto-save the exact connected / deposit wallet address as Profile Withdrawal & Auto-Return address
-  state.verifiedOriginBep20Wallet = fromAddress;
-  state.verifiedOriginDepositTxHash = txHash;
-  state.kyc.bep20WalletAddress = fromAddress;
-  state.kyc.selfCryptoWalletAddress = fromAddress;
-  state.kyc.selfCryptoNetwork = 'BEP20';
-  state.kyc.walletUpdatedAt = nowIso;
-
-  for (const entry of state.levelCommissions || []) {
-    if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
-      entry.payoutWalletAddress = fromAddress;
-    }
-  }
-
-  const depositTx: WalletTransaction = {
-    id: `wtx-${crypto.randomUUID()}`,
-    txNumber: generateOrderNumber('BSC'),
-    action: 'DEPOSIT',
-    gateway: 'USDT_BEP20_ONCHAIN',
-    asset: 'USDT',
-    networkOrMethod:
-      config.network === 'BSC_TESTNET'
-        ? 'BSC Testnet (BEP20 Wealth Plan Direct)'
-        : 'BNB Smart Chain (BEP20 Wealth Plan Direct)',
-    amount: amountUsdt,
-    fee: 0,
-    netAmount: amountUsdt,
-    destinationAddress: toAddress,
-    senderWalletAddress: fromAddress,
-    txHashOrRef: txHash,
-    onChainVerified: true,
-    onChainBlockNumber: blockNumber,
-    onChainConfirmations: confirmations,
-    status: 'COMPLETED',
-    createdAt: nowIso,
-  };
-  state.walletTransactions.unshift(depositTx);
-
-  let wallet = state.wallets.find((w) => w.asset === 'USDT');
-  if (!wallet) {
-    wallet = { asset: 'USDT', name: 'Tether USD', free: 0, locked: 0, avgBuyPrice: 1 };
-    state.wallets.push(wallet);
-  }
-
-  // Validate cycle unlock & Equal-or-Higher floor before locking into Smart Yield Returns
-  const highestPreviousPrincipal = getHighestPreviousInvestmentUsdt(state.fixedInvestments);
-  const minRequiredUsdt = getMinRequiredSmartYieldUsdt(state.fixedInvestments, plan.minInvestmentUsdt);
-  const cycleUnlocked = isCycleUnlockedForUser(plan.cycleDays, state.fixedInvestments);
-
-  if (!cycleUnlocked || amountUsdt < minRequiredUsdt || amountUsdt > 1_000_000) {
-    // Credit verified USDT safely to Spot Wallet so on-chain deposit is never lost
-    wallet.free = Number((wallet.free + amountUsdt).toFixed(6));
-    record.state = state;
-    await persistDb(db);
-
-    const warning = !cycleUnlocked
-      ? `Verified +${amountUsdt.toFixed(2)} USDT deposit & saved ${fromAddress} to Profile, and credited funds to your Spot USDT Wallet because the ${plan.cycleDays}-Day cycle is currently locked.`
-      : `Verified +${amountUsdt.toFixed(2)} USDT deposit & saved ${fromAddress} to Profile, and credited funds to your Spot USDT Wallet because the Smart Yield minimum is ${minRequiredUsdt.toFixed(2)} USDT${highestPreviousPrincipal > 0 ? ` (previous highest: ${highestPreviousPrincipal.toFixed(2)} USDT)` : ''}.`;
-
-    return {
-      state,
-      order: null,
-      transaction: depositTx,
-      capturedOriginWallet: fromAddress,
-      creditedUsdt: amountUsdt,
-      confirmations,
-      explorerUrl,
-      releasedPendingCommissionsUsdt: 0,
-      releasedPendingCommissionsCount: 0,
-      warning,
-    };
-  }
-
-  const principal = Number(amountUsdt.toFixed(2));
-  const effectiveRoiPct = getCappedCycleRoiPct(plan.cycleDays, plan.roiPct + plan.bonusPct);
-  const grossProfit = Number(((principal * effectiveRoiPct) / 100).toFixed(2));
-  const grossReturnUsdt = Number((principal + grossProfit).toFixed(2));
-  const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
-    ? state.businessPlanAdmin.adminDeductionPct
-    : 0;
-  const adminFeeUsdt = Number(((grossProfit * adminFeePct) / 100).toFixed(2));
-  const netReturnUsdt = Number((grossReturnUsdt - adminFeeUsdt).toFixed(2));
-
-  const maturesAt = new Date(now.getTime() + getCycleDurationMs(plan.cycleDays));
-  const contractNumber = generateOrderNumber('SYR');
-
-  const order: FixedInvestmentOrder = {
-    id: `finv-${crypto.randomUUID()}`,
-    contractNumber,
-    cycleDays: plan.cycleDays,
-    token: 'USDT',
-    principalUsdt: principal,
-    roiPct: effectiveRoiPct,
-    grossReturnUsdt,
-    adminFeePct,
-    netReturnUsdt,
-    initiatorWalletAddress: fromAddress,
-    originDepositWalletAddress: fromAddress,
-    originDepositTxHash: txHash,
-    originWalletSource: 'ONCHAIN_DEPOSIT',
-    smartContractAddress: `0x7a9e${deterministicHash(`syr:${contractNumber}`, 36, '0123456789abcdef')}`,
-    status: 'ACTIVE',
-    startedAt: nowIso,
-    maturesAt: maturesAt.toISOString(),
-    commissionDistributed: false,
-    payoutStatus: 'PENDING_MATURITY',
-  };
-
-  state.fixedInvestments.unshift(order);
-  state.botConfig.enabled = true;
-
-  // Preserve any residual fractional dust above 2 decimals if applicable
-  const dust = Number((amountUsdt - principal).toFixed(6));
-  if (dust > 0) {
-    wallet.free = Number((wallet.free + dust).toFixed(6));
-  }
-
-  const released = releasePendingCommissionsOnActivation(state, nowIso);
-  syncCycleTradingOrdersForUser(state, now.getTime());
-  syncAllNetworkMetrics(db);
-  distributeUplineLevelCommissions(db, record, order);
-  syncAllNetworkMetrics(db);
-  record.state = state;
-  await persistDb(db);
-
-  void runAutoOnChainLevelRoiPayoutWorker().catch((err) => {
-    console.error('Instant Level ROI auto-payout worker error:', err);
-  });
-
-  return {
-    state,
-    order,
-    transaction: depositTx,
-    capturedOriginWallet: fromAddress,
-    creditedUsdt: amountUsdt,
-    confirmations,
-    explorerUrl,
-    releasedPendingCommissionsUsdt: released.releasedUsdt,
-    releasedPendingCommissionsCount: released.releasedCount,
-  };
 }
 
 export async function settleFixedInvestment(
@@ -4626,124 +5259,474 @@ export async function settleFixedInvestment(
   simulateMaturity = false,
   callerIsAdmin = false
 ): Promise<{ state: TradingState; order: FixedInvestmentOrder } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const record = db.usersByEmail[email];
-  if (!record) return { error: 'Account not found.' };
-  const state = hydrateUserState(record.state);
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email) return { error: 'Account not found.' };
+    const record = db.usersByEmail[email];
+    if (!record) return { error: 'Account not found.' };
+    const state = hydrateUserState(record.state);
 
-  const order = state.fixedInvestments.find((o) => o.id === orderId);
-  if (!order) return { error: 'Smart Yield Returns position not found.' };
-  if (order.status === 'SETTLED') return { error: 'This Smart Yield Returns position has already been settled.' };
+    const order = state.fixedInvestments.find((o) => o.id === orderId);
+    if (!order) return { error: 'Smart Yield Returns position not found.' };
+    if (order.status === 'SETTLED') return { error: 'This Smart Yield Returns position has already been settled.' };
 
-  const allowForceSettle = Boolean(simulateMaturity) && (callerIsAdmin || isSuperAdminInDb(db, userId));
-  const matured = new Date(order.maturesAt).getTime() <= Date.now();
-  if (!matured && !allowForceSettle) {
+    const allowForceSettle = Boolean(simulateMaturity) && (callerIsAdmin || isSuperAdminInDb(db, userId));
+    const matured = new Date(order.maturesAt).getTime() <= Date.now();
+    if (!matured && !allowForceSettle) {
+      return {
+        error:
+          'Smart Yield Returns cycle has not reached maturity yet. Early force-settlement is restricted to Super Admin.',
+      };
+    }
+
+    syncAllNetworkMetrics(db);
+    executeOrderSettlementInternal(db, record, order);
+    syncAllNetworkMetrics(db);
+    await persistDb(db);
+    return { state, order };
+  });
+}
+
+const inFlightRankClaims = new Set<string>();
+
+async function executeHotWalletRankPayout(params: {
+  config: BscTreasuryConfig;
+  targetWallet: string;
+  amountUsdt: number;
+}): Promise<
+  | {
+      ok: true;
+      txHash: string;
+      fromAddress: string;
+      toAddress: string;
+      amountUsdt: number;
+      blockNumber: number;
+      explorerUrl: string;
+    }
+  | { ok: false; error: string }
+> {
+  const expectedHotWallet = normalizeEvmAddress(RANK_HOT_WALLET_ADDRESS);
+  const signer = getHotWalletSignerInfo();
+  if (!signer.configured || !signer.signerAddress) {
+    let balanceNote = '';
+    try {
+      const bal = await fetchAddressBep20Balances(params.config, expectedHotWallet);
+      balanceNote = ` Live Hot Wallet (${expectedHotWallet}) balance: ${bal.usdtBalance.toFixed(2)} USDT / ${bal.bnbBalance.toFixed(5)} BNB.`;
+    } catch {
+      balanceNote = '';
+    }
     return {
-      error:
-        'Smart Yield Returns cycle has not reached maturity yet. Early force-settlement is restricted to Super Admin.',
+      ok: false,
+      error: `Trade Engine Hot Wallet (${expectedHotWallet}) signing key (BSC_HOT_WALLET_PRIVATE_KEY) is not configured in server Secrets.${balanceNote}`,
     };
   }
-
-  syncAllNetworkMetrics(db);
-  executeOrderSettlementInternal(db, record, order);
-  syncAllNetworkMetrics(db);
-  await persistDb(db);
-  return { state, order };
+  if (normalizeEvmAddress(signer.signerAddress) !== expectedHotWallet) {
+    return {
+      ok: false,
+      error: `Configured BSC_HOT_WALLET_PRIVATE_KEY signer (${signer.signerAddress}) does not match Trade Engine Hot Wallet (${expectedHotWallet}). Update BSC_HOT_WALLET_PRIVATE_KEY to sign from ${expectedHotWallet}.`,
+    };
+  }
+  const dispatchRes = await dispatchBep20UsdtPayoutFromHotWallet(
+    params.config,
+    params.targetWallet,
+    params.amountUsdt
+  );
+  if (!dispatchRes.ok) {
+    return { ok: false, error: dispatchRes.error };
+  }
+  return {
+    ok: true,
+    txHash: dispatchRes.data.txHash,
+    fromAddress: dispatchRes.data.fromAddress,
+    toAddress: dispatchRes.data.toAddress,
+    amountUsdt: dispatchRes.data.amountUsdt,
+    blockNumber: dispatchRes.data.blockNumber,
+    explorerUrl: dispatchRes.data.explorerUrl,
+  };
 }
 
 export async function claimRankReward(
   userId: string,
   rankId: string
-): Promise<{ state: TradingState; netInstantUsdt: number } | { error: string }> {
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email) return { error: 'Account not found.' };
-  const record = db.usersByEmail[email];
-  if (!record) return { error: 'Account not found.' };
-  syncAllNetworkMetrics(db);
-  const state = hydrateUserState(record.state);
-
-  if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
-    const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
-    return {
-      error: `Active Smart Yield Returns investment required to receive Rank Income. Reinvest at least ${minRequired.toFixed(2)} USDT in Smart Yield Returns to activate your ID and claim rank rewards.`,
-    };
+): Promise<
+  | {
+      state: TradingState;
+      netInstantUsdt: number;
+      txHash: string;
+      fromHotWallet: string;
+      toWalletAddress: string;
+      explorerUrl: string;
+    }
+  | { error: string }
+> {
+  const flightKey = `${userId}:INSTANT:${rankId}`;
+  if (inFlightRankClaims.has(flightKey)) {
+    return { error: 'Rank reward claim is already processing from Hot Wallet. Please wait...' };
   }
+  inFlightRankClaims.add(flightKey);
+  try {
+    return await withUserLock(userId, async () => {
+      const db = await ensureDbLoaded();
+      const email = db.emailById[userId];
+      if (!email) return { error: 'Account not found.' };
+      const record = db.usersByEmail[email];
+      if (!record) return { error: 'Account not found.' };
+      syncAllNetworkMetrics(db);
+      const state = hydrateUserState(record.state);
 
-  const tier = RANK_REWARD_TIERS.find((r) => r.id === rankId);
-  if (!tier) return { error: 'Invalid rank reward tier.' };
+      if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
+        const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
+        return {
+          error: `Active Smart Yield Returns investment required to receive Rank Income. Reinvest at least ${minRequired.toFixed(2)} USDT in Smart Yield Returns to activate your ID and claim rank rewards.`,
+        };
+      }
 
-  if (state.networkStats.claimedRankIds.includes(rankId)) {
-    return { error: `${tier.name} has already been achieved and claimed. Ranks cannot be re-claimed.` };
-  }
+      const tier = RANK_REWARD_TIERS.find((r) => r.id === rankId);
+      if (!tier) return { error: 'Invalid rank reward tier.' };
 
-  const qualified = isRankQualified(tier, {
-    selfInvestmentUsdt: state.networkStats.selfInvestmentUsdt,
-    strongLegVolumeUsdt: state.networkStats.strongLegVolumeUsdt,
-    weakerLegVolumeUsdt: state.networkStats.weakerLegVolumeUsdt,
-    strongLegAchievers: state.networkStats.strongLegAchievers,
-    weakerLegAchievers: state.networkStats.weakerLegAchievers,
-    admin: state.businessPlanAdmin,
-    claimedRankIds: state.networkStats.claimedRankIds,
-    rankConsumedVolumeUsdt: state.networkStats.rankConsumedVolumeUsdt,
-  });
+      if (state.networkStats.claimedRankIds.includes(rankId)) {
+        return { error: `${tier.name} has already been achieved and claimed. Ranks cannot be re-claimed.` };
+      }
 
-  if (!qualified) {
-    const freshVol = computeFreshRankLegVolumes({
-      strongLegVolumeUsdt: state.networkStats.strongLegVolumeUsdt,
-      weakerLegVolumeUsdt: state.networkStats.weakerLegVolumeUsdt,
-      rankConsumedVolumeUsdt: state.networkStats.rankConsumedVolumeUsdt,
-      claimedRankIds: state.networkStats.claimedRankIds,
+      const qualified = isRankQualified(tier, {
+        selfInvestmentUsdt: state.networkStats.selfInvestmentUsdt,
+        strongLegVolumeUsdt: state.networkStats.strongLegVolumeUsdt,
+        weakerLegVolumeUsdt: state.networkStats.weakerLegVolumeUsdt,
+        strongLegAchievers: state.networkStats.strongLegAchievers,
+        weakerLegAchievers: state.networkStats.weakerLegAchievers,
+        admin: state.businessPlanAdmin,
+        claimedRankIds: state.networkStats.claimedRankIds,
+        rankConsumedVolumeUsdt: state.networkStats.rankConsumedVolumeUsdt,
+      });
+
+      if (!qualified) {
+        const freshVol = computeFreshRankLegVolumes({
+          strongLegVolumeUsdt: state.networkStats.strongLegVolumeUsdt,
+          weakerLegVolumeUsdt: state.networkStats.weakerLegVolumeUsdt,
+          rankConsumedVolumeUsdt: state.networkStats.rankConsumedVolumeUsdt,
+          claimedRankIds: state.networkStats.claimedRankIds,
+        });
+        return {
+          error: `Not yet qualified for ${tier.name}. Fresh Strong/Weaker leg volume is $${freshVol.freshStrongLegUsdt.toFixed(0)} / $${freshVol.freshWeakerLegUsdt.toFixed(0)} (previous rank volumes are excluded).`,
+        };
+      }
+
+      const targetWallet = resolveMemberRealBep20Wallet(state);
+      if (!targetWallet) {
+        return {
+          error: `Please save your BEP20 Payout Wallet (0x...) in KYC or My Earnings first so ${tier.name} Instant Reward can be transferred directly from Trade Engine Hot Wallet (${RANK_HOT_WALLET_ADDRESS}).`,
+        };
+      }
+
+      const grossInstant =
+        tier.id === 'silver' ? state.businessPlanAdmin.silverInstantUsdt : tier.instantRewardUsdt;
+      const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
+        ? state.businessPlanAdmin.adminDeductionPct
+        : 0;
+      const feeUsdt = Number(((grossInstant * adminFeePct) / 100).toFixed(2));
+      const netInstantUsdt = Number((grossInstant - feeUsdt).toFixed(2));
+
+      const config = await ensureBscTreasuryConfigLoaded();
+      const payoutRes = await executeHotWalletRankPayout({
+        config,
+        targetWallet,
+        amountUsdt: netInstantUsdt,
+      });
+      if (!payoutRes.ok) {
+        return { error: payoutRes.error };
+      }
+
+      const nowIso = new Date().toISOString();
+      const txNumber = generateOrderNumber('RNK');
+
+      state.networkStats.claimedRankIds.push(rankId);
+      if (tier.requirementType === 'VOLUME' && tier.requiredVolumeUsdt) {
+        state.networkStats.rankConsumedVolumeUsdt = Number(
+          ((state.networkStats.rankConsumedVolumeUsdt || 0) + tier.requiredVolumeUsdt).toFixed(2)
+        );
+      }
+      state.networkStats.totalRankRewardsUsdt = Number(
+        (state.networkStats.totalRankRewardsUsdt + netInstantUsdt).toFixed(2)
+      );
+
+      if (!state.networkStats.rankBonusProgress) {
+        state.networkStats.rankBonusProgress = {};
+      }
+      const existingProgress: RankBonusProgressEntry = state.networkStats.rankBonusProgress[rankId] || {
+        weeklyClaimedCount: 0,
+        lastWeeklyClaimedAt: null,
+        dailyClaimedCount: 0,
+        lastDailyClaimedAt: null,
+      };
+      state.networkStats.rankBonusProgress[rankId] = {
+        ...existingProgress,
+        instantTxHash: payoutRes.txHash,
+        instantClaimedAt: nowIso,
+      };
+
+      if (!Array.isArray(state.networkStats.rankBonusClaims)) {
+        state.networkStats.rankBonusClaims = [];
+      }
+      const claimRecord: RankBonusClaimRecord = {
+        id: `rbc-${crypto.randomUUID()}`,
+        txNumber,
+        rankId,
+        rankName: tier.name,
+        bonusType: 'INSTANT',
+        grossAmountUsdt: grossInstant,
+        adminFeePct,
+        adminFeeUsdt: feeUsdt,
+        netAmountUsdt: netInstantUsdt,
+        fromHotWallet: payoutRes.fromAddress,
+        toWalletAddress: targetWallet,
+        txHash: payoutRes.txHash,
+        explorerUrl: payoutRes.explorerUrl,
+        claimedAt: nowIso,
+      };
+      state.networkStats.rankBonusClaims.unshift(claimRecord);
+
+      state.walletTransactions.unshift({
+        id: `wtx-${crypto.randomUUID()}`,
+        txNumber,
+        action: 'WITHDRAW',
+        gateway: 'RANK_REWARD_ONCHAIN_PAYOUT',
+        asset: 'USDT',
+        networkOrMethod: `${tier.name} Instant Reward · Hot Wallet BEP20`,
+        amount: grossInstant,
+        fee: feeUsdt,
+        netAmount: netInstantUsdt,
+        destinationAddress: targetWallet,
+        senderWalletAddress: payoutRes.fromAddress,
+        txHashOrRef: payoutRes.txHash,
+        onChainVerified: true,
+        onChainBlockNumber: payoutRes.blockNumber,
+        status: 'COMPLETED',
+        createdAt: nowIso,
+      });
+
+      syncAllNetworkMetrics(db);
+      await persistDb(db, [record.id]);
+      return {
+        state,
+        netInstantUsdt,
+        txHash: payoutRes.txHash,
+        fromHotWallet: payoutRes.fromAddress,
+        toWalletAddress: targetWallet,
+        explorerUrl: payoutRes.explorerUrl,
+      };
     });
-    return {
-      error: `Not yet qualified for ${tier.name}. Fresh Strong/Weaker leg volume is $${freshVol.freshStrongLegUsdt.toFixed(0)} / $${freshVol.freshWeakerLegUsdt.toFixed(0)} (previous rank volumes are excluded).`,
-    };
+  } finally {
+    inFlightRankClaims.delete(flightKey);
   }
+}
 
-  const grossInstant =
-    tier.id === 'silver' ? state.businessPlanAdmin.silverInstantUsdt : tier.instantRewardUsdt;
-  const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
-    ? state.businessPlanAdmin.adminDeductionPct
-    : 0;
-  const feeUsdt = Number(((grossInstant * adminFeePct) / 100).toFixed(2));
-  const netInstantUsdt = Number((grossInstant - feeUsdt).toFixed(2));
-
-  const usdtWallet = state.wallets.find((w) => w.asset === 'USDT');
-  if (usdtWallet) {
-    usdtWallet.free = Number((usdtWallet.free + netInstantUsdt).toFixed(4));
+export async function claimRankPeriodicBonus(
+  userId: string,
+  rankId: string,
+  bonusType: 'WEEKLY' | 'DAILY'
+): Promise<
+  | {
+      state: TradingState;
+      bonusType: 'WEEKLY' | 'DAILY';
+      netBonusUsdt: number;
+      txHash: string;
+      fromHotWallet: string;
+      toWalletAddress: string;
+      explorerUrl: string;
+      cycleIndex: number;
+    }
+  | { error: string }
+> {
+  const cleanType: 'WEEKLY' | 'DAILY' = bonusType === 'DAILY' ? 'DAILY' : 'WEEKLY';
+  const flightKey = `${userId}:${cleanType}:${rankId}`;
+  if (inFlightRankClaims.has(flightKey)) {
+    return { error: `${cleanType} rank bonus claim is already in progress from Hot Wallet.` };
   }
+  inFlightRankClaims.add(flightKey);
+  try {
+    return await withUserLock(userId, async () => {
+      const db = await ensureDbLoaded();
+      const email = db.emailById[userId];
+      if (!email) return { error: 'Account not found.' };
+      const record = db.usersByEmail[email];
+      if (!record) return { error: 'Account not found.' };
+      syncAllNetworkMetrics(db);
+      const state = hydrateUserState(record.state);
 
-  state.networkStats.claimedRankIds.push(rankId);
-  if (tier.requirementType === 'VOLUME' && tier.requiredVolumeUsdt) {
-    state.networkStats.rankConsumedVolumeUsdt = Number(
-      ((state.networkStats.rankConsumedVolumeUsdt || 0) + tier.requiredVolumeUsdt).toFixed(2)
-    );
+      if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
+        const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
+        return {
+          error: `Active Smart Yield Returns investment required to claim Rank ${cleanType === 'WEEKLY' ? 'Weekly' : 'Daily'} Bonus. Reinvest at least ${minRequired.toFixed(2)} USDT first.`,
+        };
+      }
+
+      const tier = RANK_REWARD_TIERS.find((r) => r.id === rankId);
+      if (!tier) return { error: 'Invalid rank reward tier.' };
+
+      if (!state.networkStats.claimedRankIds.includes(rankId)) {
+        return {
+          error: `Please claim your ${tier.name} Instant Reward first before claiming ${cleanType === 'WEEKLY' ? 'Weekly' : 'Daily'} bonuses.`,
+        };
+      }
+
+      const nowMs = Date.now();
+      const status = getRankPeriodicBonusStatus({
+        tier,
+        admin: state.businessPlanAdmin,
+        claimedRankIds: state.networkStats.claimedRankIds,
+        rankBonusProgress: state.networkStats.rankBonusProgress,
+        nowMs,
+      });
+
+      let grossAmountUsdt = 0;
+      let cycleIndex = 1;
+
+      if (cleanType === 'WEEKLY') {
+        if (!status.hasWeeklyProgram) {
+          return { error: `${tier.name} does not have a Weekly bonus schedule.` };
+        }
+        if (status.weeklyCompleted) {
+          return {
+            error: `All ${status.maxWeeks}/${status.maxWeeks} Weekly bonus payouts for ${tier.name} have already been claimed.`,
+          };
+        }
+        if (!status.canClaimWeekly && status.weeklyRemainingMs > 0) {
+          const hrsLeft = Math.ceil(status.weeklyRemainingMs / 3_600_000);
+          return {
+            error: `Weekly bonus can be claimed once per week. Next ${tier.name} weekly claim unlocks in ~${hrsLeft} hour(s).`,
+          };
+        }
+        grossAmountUsdt = status.grossWeekly;
+        cycleIndex = status.weeklyClaimedCount + 1;
+      } else {
+        if (!status.hasDailyProgram) {
+          return { error: `${tier.name} does not have a Daily bonus schedule.` };
+        }
+        if (!status.canClaimDaily && status.dailyRemainingMs > 0) {
+          const hrsLeft = Math.ceil(status.dailyRemainingMs / 3_600_000);
+          return {
+            error: `Daily bonus can be claimed once every 24 hours. Next ${tier.name} daily claim unlocks in ~${hrsLeft} hour(s).`,
+          };
+        }
+        grossAmountUsdt = status.grossDaily;
+        cycleIndex = status.dailyClaimedCount + 1;
+      }
+
+      const targetWallet = resolveMemberRealBep20Wallet(state);
+      if (!targetWallet) {
+        return {
+          error: `Please save your BEP20 Payout Wallet (0x...) in KYC or My Earnings first so ${tier.name} ${cleanType === 'WEEKLY' ? 'Weekly' : 'Daily'} Bonus can be sent from Trade Engine Hot Wallet (${RANK_HOT_WALLET_ADDRESS}).`,
+        };
+      }
+
+      const adminFeePct = state.businessPlanAdmin.adminDeductionEnabled
+        ? state.businessPlanAdmin.adminDeductionPct
+        : 0;
+      const feeUsdt = Number(((grossAmountUsdt * adminFeePct) / 100).toFixed(2));
+      const netBonusUsdt = Number((grossAmountUsdt - feeUsdt).toFixed(2));
+
+      const config = await ensureBscTreasuryConfigLoaded();
+      const payoutRes = await executeHotWalletRankPayout({
+        config,
+        targetWallet,
+        amountUsdt: netBonusUsdt,
+      });
+      if (!payoutRes.ok) {
+        return { error: payoutRes.error };
+      }
+
+      const nowIso = new Date().toISOString();
+      const txNumber = generateOrderNumber(cleanType === 'WEEKLY' ? 'RWK' : 'RDY');
+
+      state.networkStats.totalRankRewardsUsdt = Number(
+        (state.networkStats.totalRankRewardsUsdt + netBonusUsdt).toFixed(2)
+      );
+
+      if (!state.networkStats.rankBonusProgress) {
+        state.networkStats.rankBonusProgress = {};
+      }
+      const prevProg: RankBonusProgressEntry = state.networkStats.rankBonusProgress[rankId] || {
+        weeklyClaimedCount: 0,
+        lastWeeklyClaimedAt: null,
+        dailyClaimedCount: 0,
+        lastDailyClaimedAt: null,
+      };
+      if (cleanType === 'WEEKLY') {
+        state.networkStats.rankBonusProgress[rankId] = {
+          ...prevProg,
+          weeklyClaimedCount: cycleIndex,
+          lastWeeklyClaimedAt: nowIso,
+        };
+      } else {
+        state.networkStats.rankBonusProgress[rankId] = {
+          ...prevProg,
+          dailyClaimedCount: cycleIndex,
+          lastDailyClaimedAt: nowIso,
+        };
+      }
+
+      if (!Array.isArray(state.networkStats.rankBonusClaims)) {
+        state.networkStats.rankBonusClaims = [];
+      }
+      state.networkStats.rankBonusClaims.unshift({
+        id: `rbc-${crypto.randomUUID()}`,
+        txNumber,
+        rankId,
+        rankName: tier.name,
+        bonusType: cleanType,
+        cycleIndex,
+        grossAmountUsdt,
+        adminFeePct,
+        adminFeeUsdt: feeUsdt,
+        netAmountUsdt: netBonusUsdt,
+        fromHotWallet: payoutRes.fromAddress,
+        toWalletAddress: targetWallet,
+        txHash: payoutRes.txHash,
+        explorerUrl: payoutRes.explorerUrl,
+        claimedAt: nowIso,
+      });
+
+      const cycleLabel =
+        cleanType === 'WEEKLY'
+          ? `${tier.name} Weekly Bonus (${cycleIndex}/${status.maxWeeks}) · Hot Wallet BEP20`
+          : `${tier.name} Daily Bonus (#${cycleIndex}) · Hot Wallet BEP20`;
+
+      state.walletTransactions.unshift({
+        id: `wtx-${crypto.randomUUID()}`,
+        txNumber,
+        action: 'WITHDRAW',
+        gateway: 'RANK_BONUS_ONCHAIN_PAYOUT',
+        asset: 'USDT',
+        networkOrMethod: cycleLabel,
+        amount: grossAmountUsdt,
+        fee: feeUsdt,
+        netAmount: netBonusUsdt,
+        destinationAddress: targetWallet,
+        senderWalletAddress: payoutRes.fromAddress,
+        txHashOrRef: payoutRes.txHash,
+        onChainVerified: true,
+        onChainBlockNumber: payoutRes.blockNumber,
+        status: 'COMPLETED',
+        createdAt: nowIso,
+      });
+
+      syncAllNetworkMetrics(db);
+      await persistDb(db, [record.id]);
+      return {
+        state,
+        bonusType: cleanType,
+        netBonusUsdt,
+        txHash: payoutRes.txHash,
+        fromHotWallet: payoutRes.fromAddress,
+        toWalletAddress: targetWallet,
+        explorerUrl: payoutRes.explorerUrl,
+        cycleIndex,
+      };
+    });
+  } finally {
+    inFlightRankClaims.delete(flightKey);
   }
-  state.networkStats.totalRankRewardsUsdt = Number(
-    (state.networkStats.totalRankRewardsUsdt + netInstantUsdt).toFixed(2)
-  );
-
-  state.walletTransactions.unshift({
-    id: `wtx-${crypto.randomUUID()}`,
-    txNumber: generateOrderNumber('RNK'),
-    action: 'DEPOSIT',
-    gateway: 'RANK_REWARD',
-    asset: 'USDT',
-    networkOrMethod: `${tier.name} Instant Rank Reward`,
-    amount: grossInstant,
-    fee: feeUsdt,
-    netAmount: netInstantUsdt,
-    destinationAddress: state.user.tradeEngineUid,
-    txHashOrRef: `RANK-${tier.id.toUpperCase()}`,
-    status: 'COMPLETED',
-    createdAt: new Date().toISOString(),
-  });
-
-  syncAllNetworkMetrics(db);
-  await persistDb(db);
-  return { state, netInstantUsdt };
 }
 
 export async function updateBusinessPlanAdmin(
@@ -4999,7 +5982,7 @@ export async function getAdminBackOfficeSnapshot(
   adminUserId: string,
   rootUid?: string
 ): Promise<AdminBackOfficeSnapshot | { error: string }> {
-  const db = await ensureDbLoaded();
+  const db = await ensureDbLoaded(isCloudSqlConfigured());
   if (!isSuperAdminInDb(db, adminUserId)) {
     return { error: 'Super Admin UID authorization required.' };
   }
@@ -5160,7 +6143,10 @@ export async function getAdminBackOfficeSnapshot(
       futuresPositionsCount: r.state.futuresPositions.length,
       p2pOrdersCount: r.state.p2pOrders.length,
       createdAt: r.state.user.createdAt,
-      adminVisiblePassword: r.adminVisiblePassword || null,
+      adminVisiblePassword:
+        r.state.user.role === 'SUPER_ADMIN' || r.state.user.tradeEngineUid === SUPER_ADMIN_UID
+          ? null
+          : r.adminVisiblePassword || null,
       highestRankAchievement,
       claimedRankNames,
       qualifiedRankNames,
@@ -5294,6 +6280,7 @@ export async function getAdminBackOfficeSnapshot(
     bscTreasuryConfig: await ensureBscTreasuryConfigLoaded(),
     bscSignerConfigured: getHotWalletSignerInfo().configured,
     bscSignerAddress: getHotWalletSignerInfo().signerAddress,
+    googleAuthenticatorEnabled: await ensureGoogleAuthenticatorConfigLoaded(),
   };
 
   if (adminSnapshotMemo.size > 32) {
@@ -5436,21 +6423,28 @@ export async function getLeenaPublicUidStatus(uidInput: string): Promise<{
   if (!raw) {
     return { uidEntered: '', found: false };
   }
-  const db = await ensureDbLoaded();
+  let db = await ensureDbLoaded();
   const normalizedUid = raw.replace(/[\u2010-\u2015\u2212]+/g, '-').replace(/\s+/g, '').toUpperCase();
   const compactUid = raw.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
   const isRootAdminAlias = compactUid === '0001' || compactUid === 'TE0001';
 
-  const record = Object.values(db.usersByEmail).find((u) => {
-    const uidUpper = u.state.user.tradeEngineUid.toUpperCase();
-    const uidCompact = uidUpper.replace(/[^A-Z0-9]/g, '');
-    return (
-      uidUpper === normalizedUid ||
-      uidCompact === compactUid ||
-      (/^\d{8}$/.test(compactUid) && uidUpper === `TE-${compactUid}`) ||
-      (isRootAdminAlias && uidUpper === SUPER_ADMIN_UID)
-    );
-  });
+  const findMatch = (targetDb: DatabaseSchema) =>
+    Object.values(targetDb.usersByEmail).find((u) => {
+      const uidUpper = u.state.user.tradeEngineUid.toUpperCase();
+      const uidCompact = uidUpper.replace(/[^A-Z0-9]/g, '');
+      return (
+        uidUpper === normalizedUid ||
+        uidCompact === compactUid ||
+        (/^\d{8}$/.test(compactUid) && uidUpper === `TE-${compactUid}`) ||
+        (isRootAdminAlias && uidUpper === SUPER_ADMIN_UID)
+      );
+    });
+
+  let record = findMatch(db);
+  if (!record && isCloudSqlConfigured()) {
+    db = await ensureDbLoaded(true);
+    record = findMatch(db);
+  }
 
   if (!record) {
     return { uidEntered: normalizedUid || raw, found: false };
@@ -5508,77 +6502,83 @@ export async function adminManageUser(
     newPassword?: string;
   }
 ): Promise<{ ok: true } | { error: string }> {
-  const db = await ensureDbLoaded();
-  if (!isSuperAdminInDb(db, adminUserId)) {
+  const preCheckDb = await ensureDbLoaded();
+  if (!isSuperAdminInDb(preCheckDb, adminUserId)) {
     return { error: 'Super Admin UID authorization required.' };
   }
-  const targetEmail = db.emailById[payload.targetUserId];
-  if (!targetEmail || !db.usersByEmail[targetEmail]) {
-    return { error: 'Target user not found.' };
-  }
-  const targetRecord = db.usersByEmail[targetEmail];
-  const targetState = hydrateUserState(targetRecord.state);
+  return withUserLock(payload.targetUserId, async () => {
+    const db = await ensureDbLoaded(isCloudSqlConfigured());
+    if (!isSuperAdminInDb(db, adminUserId)) {
+      return { error: 'Super Admin UID authorization required.' };
+    }
+    const targetEmail = db.emailById[payload.targetUserId];
+    if (!targetEmail || !db.usersByEmail[targetEmail]) {
+      return { error: 'Target user not found.' };
+    }
+    const targetRecord = db.usersByEmail[targetEmail];
+    const targetState = hydrateUserState(targetRecord.state);
 
-  if (payload.action === 'APPROVE_KYC') {
-    targetState.user.kycStatus = 'VERIFIED';
-    targetState.user.kycTier = 2;
-    targetState.kyc.status = 'VERIFIED';
-    targetState.kyc.tier = 2;
-    targetState.kyc.rejectionReason = null;
-  } else if (payload.action === 'REJECT_KYC') {
-    targetState.user.kycStatus = 'UNVERIFIED';
-    targetState.user.kycTier = 0;
-    targetState.kyc.status = 'UNVERIFIED';
-    targetState.kyc.tier = 0;
-    targetState.kyc.rejectionReason =
-      payload.reason?.trim() || 'Document unclear — please re-upload clear Front & Back identity proof.';
-  } else if (payload.action === 'SET_PASSWORD') {
-    if (
-      targetState.user.role === 'SUPER_ADMIN' ||
-      targetState.user.tradeEngineUid === SUPER_ADMIN_UID
-    ) {
-      return { error: 'Super Admin password is protected and cannot be overwritten here.' };
+    if (payload.action === 'APPROVE_KYC') {
+      targetState.user.kycStatus = 'VERIFIED';
+      targetState.user.kycTier = 2;
+      targetState.kyc.status = 'VERIFIED';
+      targetState.kyc.tier = 2;
+      targetState.kyc.rejectionReason = null;
+    } else if (payload.action === 'REJECT_KYC') {
+      targetState.user.kycStatus = 'UNVERIFIED';
+      targetState.user.kycTier = 0;
+      targetState.kyc.status = 'UNVERIFIED';
+      targetState.kyc.tier = 0;
+      targetState.kyc.rejectionReason =
+        payload.reason?.trim() || 'Document unclear — please re-upload clear Front & Back identity proof.';
+    } else if (payload.action === 'SET_PASSWORD') {
+      if (
+        targetState.user.role === 'SUPER_ADMIN' ||
+        targetState.user.tradeEngineUid === SUPER_ADMIN_UID
+      ) {
+        return { error: 'Super Admin password is protected and cannot be overwritten here.' };
+      }
+      const nextPass = (payload.newPassword || '').trim();
+      if (nextPass.length < 6 || nextPass.length > 128) {
+        return { error: 'New member password must be between 6 and 128 characters.' };
+      }
+      const { hash, salt } = hashPassword(nextPass);
+      targetRecord.passwordHash = hash;
+      targetRecord.passwordSalt = salt;
+      targetRecord.adminVisiblePassword = nextPass;
+    } else if (payload.action === 'CREDIT_USDT' || payload.action === 'DEBIT_USDT') {
+      const amt = Number(payload.amount || 0);
+      if (!Number.isFinite(amt) || amt <= 0) {
+        return { error: 'Enter a valid USDT amount greater than 0.' };
+      }
+      const usdt = targetState.wallets.find((w) => w.asset === 'USDT');
+      if (!usdt) return { error: 'Target USDT wallet not found.' };
+      if (payload.action === 'DEBIT_USDT' && usdt.free < amt) {
+        return { error: `Insufficient balance (${usdt.free.toFixed(2)} USDT).` };
+      }
+      usdt.free = Number(
+        (payload.action === 'CREDIT_USDT' ? usdt.free + amt : usdt.free - amt).toFixed(4)
+      );
+      targetState.walletTransactions.unshift({
+        id: `wtx-${crypto.randomUUID()}`,
+        txNumber: generateOrderNumber('ADM'),
+        action: payload.action === 'CREDIT_USDT' ? 'DEPOSIT' : 'WITHDRAW',
+        gateway: 'SUPER_ADMIN_BACKOFFICE',
+        asset: 'USDT',
+        networkOrMethod: `${SUPER_ADMIN_UID} Adjustment`,
+        amount: amt,
+        fee: 0,
+        netAmount: amt,
+        destinationAddress: targetState.user.tradeEngineUid,
+        txHashOrRef: generateOrderNumber('ADMTX'),
+        status: 'COMPLETED',
+        createdAt: new Date().toISOString(),
+      });
     }
-    const nextPass = (payload.newPassword || '').trim();
-    if (nextPass.length < 6) {
-      return { error: 'New member password must be at least 6 characters.' };
-    }
-    const { hash, salt } = hashPassword(nextPass);
-    targetRecord.passwordHash = hash;
-    targetRecord.passwordSalt = salt;
-    targetRecord.adminVisiblePassword = nextPass;
-  } else if (payload.action === 'CREDIT_USDT' || payload.action === 'DEBIT_USDT') {
-    const amt = Number(payload.amount || 0);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      return { error: 'Enter a valid USDT amount greater than 0.' };
-    }
-    const usdt = targetState.wallets.find((w) => w.asset === 'USDT');
-    if (!usdt) return { error: 'Target USDT wallet not found.' };
-    if (payload.action === 'DEBIT_USDT' && usdt.free < amt) {
-      return { error: `Insufficient balance (${usdt.free.toFixed(2)} USDT).` };
-    }
-    usdt.free = Number(
-      (payload.action === 'CREDIT_USDT' ? usdt.free + amt : usdt.free - amt).toFixed(4)
-    );
-    targetState.walletTransactions.unshift({
-      id: `wtx-${crypto.randomUUID()}`,
-      txNumber: generateOrderNumber('ADM'),
-      action: payload.action === 'CREDIT_USDT' ? 'DEPOSIT' : 'WITHDRAW',
-      gateway: 'SUPER_ADMIN_BACKOFFICE',
-      asset: 'USDT',
-      networkOrMethod: `${SUPER_ADMIN_UID} Adjustment`,
-      amount: amt,
-      fee: 0,
-      netAmount: amt,
-      destinationAddress: targetState.user.tradeEngineUid,
-      txHashOrRef: generateOrderNumber('ADMTX'),
-      status: 'COMPLETED',
-      createdAt: new Date().toISOString(),
-    });
-  }
 
-  await persistDb(db);
-  return { ok: true };
+    await persistDb(db);
+    return { ok: true };
+  });
 }
 
 export async function adminUpdateGlobalBusinessPlan(
@@ -5639,6 +6639,355 @@ export async function adminUpdateGlobalBusinessPlan(
   syncAllNetworkMetrics(db);
   await persistDb(db);
   return latest!;
+}
+
+export async function adminUpdateGoogleAuthenticatorToggle(
+  adminUserId: string,
+  enabled: boolean
+): Promise<{ enabled: boolean } | { error: string }> {
+  const db = await ensureDbLoaded(isCloudSqlConfigured());
+  if (!isSuperAdminInDb(db, adminUserId)) {
+    return { error: 'Super Admin UID authorization required.' };
+  }
+  const nextEnabled = await saveGoogleAuthenticatorConfig(enabled, SUPER_ADMIN_UID);
+  const allIds: string[] = [];
+  for (const rec of Object.values(db.usersByEmail)) {
+    rec.state = hydrateUserState(rec.state);
+    rec.state.googleAuthenticatorEnabled = nextEnabled;
+    allIds.push(rec.id);
+  }
+  bumpStoreRevision(allIds, 'google_authenticator_toggle');
+  return { enabled: nextEnabled };
+}
+
+export type MemberDataResetMode = 'TRADING_AND_ACTIVITY' | 'FULL_MEMBER_DATA';
+export type AdminDataResetMode =
+  | 'RESET_MEMBER_DATA'
+  | 'DELETE_MEMBER_ACCOUNT'
+  | 'COMPLETE_PLATFORM_RESET';
+
+function findRecordByUidInput(
+  db: DatabaseSchema,
+  rawUid: string
+): StoredUserRecord | null {
+  const cleaned = String(rawUid ?? '').trim().toUpperCase();
+  if (!cleaned) return null;
+  const digits = cleaned.replace(/^TE-/, '');
+  const normalizedUid = cleaned.startsWith('TE-') ? cleaned : `TE-${digits}`;
+  for (const rec of Object.values(db.usersByEmail)) {
+    const uid = rec.state.user.tradeEngineUid.toUpperCase();
+    if (uid === cleaned || uid === normalizedUid) {
+      return rec;
+    }
+  }
+  return null;
+}
+
+function buildResetAccountState(
+  rec: StoredUserRecord,
+  mode: MemberDataResetMode,
+  sharedBusinessPlan?: BusinessPlanAdminConfig
+): InternalTradingState {
+  const prevState = hydrateUserState(rec.state) as InternalTradingState;
+  const isSuper =
+    prevState.user.role === 'SUPER_ADMIN' ||
+    prevState.user.tradeEngineUid === SUPER_ADMIN_UID;
+  const nextUser: UserProfile = {
+    ...prevState.user,
+    kycStatus:
+      mode === 'TRADING_AND_ACTIVITY'
+        ? prevState.user.kycStatus
+        : isSuper
+        ? 'VERIFIED'
+        : 'UNVERIFIED',
+    kycTier:
+      mode === 'TRADING_AND_ACTIVITY'
+        ? prevState.user.kycTier
+        : isSuper
+        ? 2
+        : 0,
+  };
+
+  const fresh = createInitialUserState(nextUser) as InternalTradingState;
+  fresh.businessPlanAdmin = sharedBusinessPlan
+    ? { ...sharedBusinessPlan }
+    : { ...prevState.businessPlanAdmin };
+  fresh.googleAuthenticatorEnabled = getCurrentGoogleAuthenticatorEnabledSync();
+
+  if (mode === 'TRADING_AND_ACTIVITY') {
+    fresh.kyc = { ...prevState.kyc };
+    if (prevState.kycSecurity) {
+      fresh.kycSecurity = { ...prevState.kycSecurity };
+    }
+    fresh.apiKeys = Array.isArray(prevState.apiKeys) ? [...prevState.apiKeys] : [];
+    fresh.followedCoachIds = Array.isArray(prevState.followedCoachIds)
+      ? [...prevState.followedCoachIds]
+      : [];
+  } else {
+    fresh.kyc.authenticatorEnabled = false;
+    delete fresh.kycSecurity;
+  }
+
+  return hydrateUserState(fresh) as InternalTradingState;
+}
+
+export async function resetMemberAccountData(params: {
+  userId: string;
+  resetKey: string;
+  mode: MemberDataResetMode;
+}): Promise<{ state: TradingState; mode: MemberDataResetMode } | { error: string }> {
+  const mode: MemberDataResetMode =
+    params.mode === 'FULL_MEMBER_DATA' ? 'FULL_MEMBER_DATA' : 'TRADING_AND_ACTIVITY';
+  const keyCheck = verifyPlatformDataResetKey(
+    params.resetKey,
+    `data-reset:member:${params.userId}`
+  );
+  if ('error' in keyCheck) {
+    return { error: keyCheck.error };
+  }
+
+  return withUserLock(params.userId, async () => {
+    const db = await ensureDbLoaded(isCloudSqlConfigured());
+    const email = db.emailById[params.userId];
+    if (!email || !db.usersByEmail[email]) {
+      return { error: 'Account not found.' };
+    }
+    const record = db.usersByEmail[email];
+    const adminRec = db.usersByEmail[SUPER_ADMIN_EMAIL];
+    const sharedPlan = adminRec?.state?.businessPlanAdmin;
+
+    record.state = buildResetAccountState(record, mode, sharedPlan);
+
+    if (isCloudSqlConfigured()) {
+      await resetAccountChildLedgersInPg(record.id, mode === 'FULL_MEMBER_DATA');
+    } else if (mode === 'FULL_MEMBER_DATA') {
+      await deleteSupportCasesByUserInStore(record.id);
+    }
+
+    botExecutionCooldowns.delete(record.id);
+    syncAllNetworkMetrics(db);
+    await persistDb(db);
+    invalidateAdminSnapshotCache('member_data_reset');
+
+    return {
+      state: hydrateUserState(record.state),
+      mode,
+    };
+  });
+}
+
+export async function adminPerformDataReset(params: {
+  adminUserId: string;
+  resetKey: string;
+  mode: AdminDataResetMode;
+  targetUid?: string;
+  resetPlatformConfigs?: boolean;
+}): Promise<
+  | {
+      mode: AdminDataResetMode;
+      summary: string;
+      affectedAccounts: number;
+    }
+  | { error: string }
+> {
+  const keyCheck = verifyPlatformDataResetKey(
+    params.resetKey,
+    `data-reset:admin:${params.adminUserId}`
+  );
+  if ('error' in keyCheck) {
+    return { error: keyCheck.error };
+  }
+
+  const db = await ensureDbLoaded(isCloudSqlConfigured());
+  if (!isSuperAdminInDb(db, params.adminUserId)) {
+    return { error: 'Super Admin UID authorization required.' };
+  }
+
+  const adminRec =
+    db.usersByEmail[SUPER_ADMIN_EMAIL] ||
+    Object.values(db.usersByEmail).find(
+      (r) =>
+        r.state.user.role === 'SUPER_ADMIN' ||
+        r.state.user.tradeEngineUid === SUPER_ADMIN_UID
+    );
+  if (!adminRec) {
+    return { error: 'Super Admin account not found.' };
+  }
+
+  if (params.mode === 'RESET_MEMBER_DATA') {
+    const targetRec = findRecordByUidInput(db, params.targetUid || '');
+    if (!targetRec) {
+      return { error: 'Target Member UID not found.' };
+    }
+    return withUserLock(targetRec.id, async () => {
+      const latestDb = await ensureDbLoaded(isCloudSqlConfigured());
+      const freshEmail = latestDb.emailById[targetRec.id];
+      if (!freshEmail || !latestDb.usersByEmail[freshEmail]) {
+        return { error: 'Target Member account not found.' };
+      }
+      const rec = latestDb.usersByEmail[freshEmail];
+      const latestAdmin = latestDb.usersByEmail[SUPER_ADMIN_EMAIL];
+      rec.state = buildResetAccountState(
+        rec,
+        'FULL_MEMBER_DATA',
+        latestAdmin?.state?.businessPlanAdmin
+      );
+
+      if (isCloudSqlConfigured()) {
+        await resetAccountChildLedgersInPg(rec.id, true);
+      } else {
+        await deleteSupportCasesByUserInStore(rec.id);
+      }
+
+      botExecutionCooldowns.delete(rec.id);
+      syncAllNetworkMetrics(latestDb);
+      await persistDb(latestDb);
+      bumpStoreRevision([rec.id], 'admin_reset_member_data');
+
+      return {
+        mode: 'RESET_MEMBER_DATA' as const,
+        summary: `Reset all balances, trades, Smart Yield cycles, KYC, and support records for ${rec.state.user.tradeEngineUid} while keeping their login intact.`,
+        affectedAccounts: 1,
+      };
+    });
+  }
+
+  if (params.mode === 'DELETE_MEMBER_ACCOUNT') {
+    const targetRec = findRecordByUidInput(db, params.targetUid || '');
+    if (!targetRec) {
+      return { error: 'Target Member UID not found.' };
+    }
+    if (
+      targetRec.id === adminRec.id ||
+      targetRec.state.user.role === 'SUPER_ADMIN' ||
+      targetRec.state.user.tradeEngineUid === SUPER_ADMIN_UID
+    ) {
+      return { error: 'Root Super Admin account (TE-ADMIN-0001) cannot be deleted.' };
+    }
+
+    const removedUid = targetRec.state.user.tradeEngineUid;
+    const fallbackSponsorUid =
+      targetRec.state.user.referredByUid &&
+      targetRec.state.user.referredByUid !== removedUid
+        ? targetRec.state.user.referredByUid
+        : SUPER_ADMIN_UID;
+    const fallbackSponsorId =
+      targetRec.state.user.referredByUserId &&
+      targetRec.state.user.referredByUserId !== targetRec.id
+        ? targetRec.state.user.referredByUserId
+        : adminRec.id;
+
+    const targetEmail = targetRec.state.user.email.trim().toLowerCase();
+    delete db.usersByEmail[targetEmail];
+    delete db.emailById[targetRec.id];
+    botExecutionCooldowns.delete(targetRec.id);
+
+    for (const other of Object.values(db.usersByEmail)) {
+      if (
+        other.state.user.referredByUserId === targetRec.id ||
+        other.state.user.referredByUid?.toUpperCase() === removedUid.toUpperCase()
+      ) {
+        other.state.user.referredByUid = fallbackSponsorUid;
+        other.state.user.referredByUserId = fallbackSponsorId;
+      }
+    }
+
+    if (isCloudSqlConfigured()) {
+      await deleteAccountFromPg(targetRec.id);
+    } else {
+      await deleteSupportCasesByUserInStore(targetRec.id);
+    }
+
+    seedCoreAccountsIfMissing(db);
+    syncAllNetworkMetrics(db);
+    await persistDb(db);
+    bumpStoreRevision(
+      Object.values(db.usersByEmail).map((r) => r.id),
+      'admin_delete_member_account'
+    );
+
+    return {
+      mode: 'DELETE_MEMBER_ACCOUNT' as const,
+      summary: `Permanently deleted member account ${removedUid} and synced upline network metrics.`,
+      affectedAccounts: 1,
+    };
+  }
+
+  if (params.mode === 'COMPLETE_PLATFORM_RESET') {
+    const previousMemberCount = Math.max(0, Object.keys(db.usersByEmail).length - 1);
+    const resetConfigs = Boolean(params.resetPlatformConfigs);
+
+    if (resetConfigs) {
+      cachedBscTreasuryConfig = null;
+      cachedGoogleAuthenticatorEnabled = false;
+      googleAuthConfigLoadedAt = Date.now();
+      if (!isCloudSqlConfigured()) {
+        try {
+          if (fs.existsSync(BSC_CONFIG_PATH)) fs.unlinkSync(BSC_CONFIG_PATH);
+        } catch {
+          // ignore cleanup error
+        }
+        try {
+          if (fs.existsSync(SECURITY_FEATURE_CONFIG_PATH)) {
+            fs.unlinkSync(SECURITY_FEATURE_CONFIG_PATH);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+
+    const adminEmailKey = adminRec.state.user.email.trim().toLowerCase();
+    const preservedPlan = resetConfigs ? undefined : adminRec.state.businessPlanAdmin;
+    adminRec.state = buildResetAccountState(adminRec, 'FULL_MEMBER_DATA', preservedPlan);
+    adminRec.state.user.role = 'SUPER_ADMIN';
+    adminRec.state.user.kycStatus = 'VERIFIED';
+    adminRec.state.user.kycTier = 2;
+    delete adminRec.state.user.referredByUid;
+    delete adminRec.state.user.referredByUserId;
+
+    db.usersByEmail = { [adminEmailKey]: adminRec };
+    db.emailById = { [adminRec.id]: adminEmailKey };
+
+    inFlightTxHashes.clear();
+    botExecutionCooldowns.clear();
+    inFlightPayoutOrderIds.clear();
+    inFlightLevelPayoutIds.clear();
+    lastFailedLevelPayoutAt.clear();
+
+    if (isCloudSqlConfigured()) {
+      await completePlatformResetInPg(adminRec.id, resetConfigs);
+      await upsertAccountsToPg([
+        {
+          id: adminRec.id,
+          firebaseUid: adminRec.firebaseUid,
+          passwordHash: adminRec.passwordHash,
+          passwordSalt: adminRec.passwordSalt,
+          adminVisiblePassword: adminRec.adminVisiblePassword,
+          state: adminRec.state,
+        },
+      ]);
+      const freshBaseline = new Map<string, string>();
+      freshBaseline.set(adminRec.id, JSON.stringify(adminRec));
+      baselineSnapshots.set(db, freshBaseline);
+      pgDbCache = db;
+      pgDbCacheLoadedAt = Date.now();
+      pgDbCacheSignature = `${adminRec.id}:${adminRec.state.user.tradeEngineUid}:0:0:0:VERIFIED`;
+    } else {
+      await deleteAllSupportCasesInStore();
+      await persistDb(db);
+    }
+
+    bumpStoreRevision([adminRec.id], 'complete_platform_reset');
+
+    return {
+      mode: 'COMPLETE_PLATFORM_RESET' as const,
+      summary: `Complete platform reset finished: removed ${previousMemberCount} member account(s), cleared all orders/cycles/transactions/cases, and restored ${SUPER_ADMIN_UID} to clean genesis state.`,
+      affectedAccounts: previousMemberCount + 1,
+    };
+  }
+
+  return { error: 'Unsupported data reset mode.' };
 }
 
 export async function adminForceSettleYieldOrder(
@@ -6089,103 +7438,112 @@ export async function verifyAndCreditBep20Deposit(
     }
   | { error: string }
 > {
-  const config = await ensureBscTreasuryConfigLoaded();
-  const companyAddr = normalizeEvmAddress(config.companyDepositAddress);
-  if (!config.enabled || !companyAddr) {
-    return {
-      error:
-        'Real Company BEP20 Deposit Address is not configured yet. Ask Super Admin to configure it in Admin Back Office → BSC Treasury & T-1 Payouts.',
-    };
-  }
-
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email || !db.usersByEmail[email]) {
-    return { error: 'Account not found.' };
-  }
-
   const cleanTxHash = (rawTxHash || '').trim().toLowerCase();
   if (!/^0x[0-9a-f]{64}$/.test(cleanTxHash)) {
     return { error: 'Please paste a valid 66-character BNB Smart Chain TxHash (starting with 0x).' };
   }
+  if (inFlightTxHashes.has(cleanTxHash)) {
+    return { error: 'This transaction is currently being verified. Please wait a moment.' };
+  }
+  inFlightTxHashes.add(cleanTxHash);
+  try {
+    return await withUserLock(userId, async () => {
+      const config = await ensureBscTreasuryConfigLoaded();
+      const companyAddr = normalizeEvmAddress(config.companyDepositAddress);
+      if (!config.enabled || !companyAddr) {
+        return {
+          error:
+            'Real Company BEP20 Deposit Address is not configured yet. Ask Super Admin to configure it in Admin Back Office → BSC Treasury & T-1 Payouts.',
+        };
+      }
 
-  // Global replay / double-credit protection across all accounts
-  for (const rec of Object.values(db.usersByEmail)) {
-    const duplicate = (rec.state.walletTransactions || []).find(
-      (tx) => tx.txHashOrRef && tx.txHashOrRef.toLowerCase() === cleanTxHash
-    );
-    if (duplicate) {
-      return {
-        error: `Transaction ${rawTxHash.slice(0, 14)}... has already been verified and credited (${duplicate.txNumber}). Duplicate deposits are blocked.`,
+      const db = await ensureDbLoaded(isCloudSqlConfigured());
+      const email = db.emailById[userId];
+      if (!email || !db.usersByEmail[email]) {
+        return { error: 'Account not found.' };
+      }
+
+      // Global replay / double-credit protection across all accounts
+      for (const rec of Object.values(db.usersByEmail)) {
+        const duplicate = (rec.state.walletTransactions || []).find(
+          (tx) => tx.txHashOrRef && tx.txHashOrRef.toLowerCase() === cleanTxHash
+        );
+        if (duplicate) {
+          return {
+            error: `Transaction ${rawTxHash.slice(0, 14)}... has already been verified and credited (${duplicate.txNumber}). Duplicate deposits are blocked.`,
+          };
+        }
+      }
+
+      // Step 2: Live BNB Smart Chain RPC verification & origin sender wallet capture
+      const verification = await verifyBep20UsdtTransferOnChain(config, cleanTxHash, companyAddr, 5);
+      if (!verification.ok) {
+        return { error: verification.error };
+      }
+
+      const { fromAddress, toAddress, amountUsdt, blockNumber, confirmations, txHash, explorerUrl } =
+        verification.data;
+
+      const state = hydrateUserState(db.usersByEmail[email].state);
+      let wallet = state.wallets.find((w) => w.asset === 'USDT');
+      if (!wallet) {
+        wallet = { asset: 'USDT', name: 'Tether USD', free: 0, locked: 0, avgBuyPrice: 1 };
+        state.wallets.push(wallet);
+      }
+      wallet.free = Number((wallet.free + amountUsdt).toFixed(6));
+
+      // Always save verified Origin Sender Wallet as Return Destination & Profile Withdrawal Wallet
+      const nowIso = new Date().toISOString();
+      state.verifiedOriginBep20Wallet = fromAddress;
+      state.verifiedOriginDepositTxHash = txHash;
+      state.kyc.bep20WalletAddress = fromAddress;
+      state.kyc.selfCryptoWalletAddress = fromAddress;
+      state.kyc.selfCryptoNetwork = 'BEP20';
+      state.kyc.walletUpdatedAt = nowIso;
+
+      for (const entry of state.levelCommissions || []) {
+        if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
+          entry.payoutWalletAddress = fromAddress;
+        }
+      }
+
+      const tx: WalletTransaction = {
+        id: `wtx-${crypto.randomUUID()}`,
+        txNumber: generateOrderNumber('BSC'),
+        action: 'DEPOSIT',
+        gateway: 'USDT_BEP20_ONCHAIN',
+        asset: 'USDT',
+        networkOrMethod:
+          config.network === 'BSC_TESTNET' ? 'BSC Testnet (BEP20 Verified)' : 'BNB Smart Chain (BEP20 Verified)',
+        amount: amountUsdt,
+        fee: 0,
+        netAmount: amountUsdt,
+        destinationAddress: toAddress,
+        senderWalletAddress: fromAddress,
+        txHashOrRef: txHash,
+        onChainVerified: true,
+        onChainBlockNumber: blockNumber,
+        onChainConfirmations: confirmations,
+        status: 'COMPLETED',
+        createdAt: new Date().toISOString(),
       };
-    }
+
+      state.walletTransactions.unshift(tx);
+      db.usersByEmail[email].state = state;
+      await persistDb(db);
+
+      return {
+        state,
+        transaction: tx,
+        capturedOriginWallet: fromAddress,
+        creditedUsdt: amountUsdt,
+        confirmations,
+        explorerUrl,
+      };
+    });
+  } finally {
+    inFlightTxHashes.delete(cleanTxHash);
   }
-
-  // Step 2: Live BNB Smart Chain RPC verification & origin sender wallet capture
-  const verification = await verifyBep20UsdtTransferOnChain(config, cleanTxHash, companyAddr, 5);
-  if (!verification.ok) {
-    return { error: verification.error };
-  }
-
-  const { fromAddress, toAddress, amountUsdt, blockNumber, confirmations, txHash, explorerUrl } =
-    verification.data;
-
-  const state = hydrateUserState(db.usersByEmail[email].state);
-  let wallet = state.wallets.find((w) => w.asset === 'USDT');
-  if (!wallet) {
-    wallet = { asset: 'USDT', name: 'Tether USD', free: 0, locked: 0, avgBuyPrice: 1 };
-    state.wallets.push(wallet);
-  }
-  wallet.free = Number((wallet.free + amountUsdt).toFixed(6));
-
-  // Always save verified Origin Sender Wallet as Return Destination & Profile Withdrawal Wallet
-  const nowIso = new Date().toISOString();
-  state.verifiedOriginBep20Wallet = fromAddress;
-  state.verifiedOriginDepositTxHash = txHash;
-  state.kyc.bep20WalletAddress = fromAddress;
-  state.kyc.selfCryptoWalletAddress = fromAddress;
-  state.kyc.selfCryptoNetwork = 'BEP20';
-  state.kyc.walletUpdatedAt = nowIso;
-
-  for (const entry of state.levelCommissions || []) {
-    if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
-      entry.payoutWalletAddress = fromAddress;
-    }
-  }
-
-  const tx: WalletTransaction = {
-    id: `wtx-${crypto.randomUUID()}`,
-    txNumber: generateOrderNumber('BSC'),
-    action: 'DEPOSIT',
-    gateway: 'USDT_BEP20_ONCHAIN',
-    asset: 'USDT',
-    networkOrMethod:
-      config.network === 'BSC_TESTNET' ? 'BSC Testnet (BEP20 Verified)' : 'BNB Smart Chain (BEP20 Verified)',
-    amount: amountUsdt,
-    fee: 0,
-    netAmount: amountUsdt,
-    destinationAddress: toAddress,
-    senderWalletAddress: fromAddress,
-    txHashOrRef: txHash,
-    onChainVerified: true,
-    onChainBlockNumber: blockNumber,
-    onChainConfirmations: confirmations,
-    status: 'COMPLETED',
-    createdAt: new Date().toISOString(),
-  };
-
-  state.walletTransactions.unshift(tx);
-  db.usersByEmail[email].state = state;
-  await persistDb(db);
-
-  return {
-    state,
-    transaction: tx,
-    capturedOriginWallet: fromAddress,
-    creditedUsdt: amountUsdt,
-    confirmations,
-    explorerUrl,
-  };
 }
 
 export async function adminExecuteOnChainYieldPayout(
@@ -6206,126 +7564,132 @@ export async function adminExecuteOnChainYieldPayout(
     }
   | { error: string }
 > {
-  const db = await ensureDbLoaded();
-  if (!isSuperAdminInDb(db, adminUserId)) {
+  const preCheckDb = await ensureDbLoaded();
+  if (!isSuperAdminInDb(preCheckDb, adminUserId)) {
     return { error: 'Super Admin UID authorization required.' };
   }
+  return withUserLock(payload.targetUserId, async () => {
+    const db = await ensureDbLoaded(isCloudSqlConfigured());
+    if (!isSuperAdminInDb(db, adminUserId)) {
+      return { error: 'Super Admin UID authorization required.' };
+    }
 
-  const email = db.emailById[payload.targetUserId];
-  if (!email || !db.usersByEmail[email]) {
-    return { error: 'Target member account not found.' };
-  }
-  const record = db.usersByEmail[email];
-  const state = hydrateUserState(record.state);
-  const order = state.fixedInvestments.find((o) => o.id === payload.orderId);
-  if (!order) {
-    return { error: 'Smart Yield Returns contract not found.' };
-  }
-  if (order.payoutStatus === 'ONCHAIN_PAID' && order.payoutTxHash) {
-    return {
-      error: `Contract ${order.contractNumber} was already paid on-chain (TxHash: ${order.payoutTxHash.slice(0, 14)}...).`,
-    };
-  }
-  if (inFlightPayoutOrderIds.has(order.id)) {
-    return { error: `On-chain payout for ${order.contractNumber} is already in progress.` };
-  }
+    const email = db.emailById[payload.targetUserId];
+    if (!email || !db.usersByEmail[email]) {
+      return { error: 'Target member account not found.' };
+    }
+    const record = db.usersByEmail[email];
+    const state = hydrateUserState(record.state);
+    const order = state.fixedInvestments.find((o) => o.id === payload.orderId);
+    if (!order) {
+      return { error: 'Smart Yield Returns contract not found.' };
+    }
+    if (order.payoutStatus === 'ONCHAIN_PAID' && order.payoutTxHash) {
+      return {
+        error: `Contract ${order.contractNumber} was already paid on-chain (TxHash: ${order.payoutTxHash.slice(0, 14)}...).`,
+      };
+    }
+    if (inFlightPayoutOrderIds.has(order.id)) {
+      return { error: `On-chain payout for ${order.contractNumber} is already in progress.` };
+    }
 
-  const matured = new Date(order.maturesAt).getTime() <= Date.now();
-  if (!matured && !payload.forceBeforeMaturity) {
-    return {
-      error: `Contract ${order.contractNumber} has not reached maturity yet (${order.maturesAt}). Enable Force Early Payout if you intentionally want to pay before maturity.`,
-    };
-  }
+    const matured = new Date(order.maturesAt).getTime() <= Date.now();
+    if (!matured && !payload.forceBeforeMaturity) {
+      return {
+        error: `Contract ${order.contractNumber} has not reached maturity yet (${order.maturesAt}). Enable Force Early Payout if you intentionally want to pay before maturity.`,
+      };
+    }
 
-  const returnWallet = normalizeEvmAddress(
-    order.originDepositWalletAddress ||
-      state.verifiedOriginBep20Wallet ||
-      state.kyc.bep20WalletAddress ||
-      order.initiatorWalletAddress
-  );
-  if (!returnWallet) {
-    return {
-      error: `No valid BEP20 Return Destination Wallet found for ${state.user.tradeEngineUid}. Ensure the member deposited via BEP20 or saved a valid 0x... BP20 wallet in KYC.`,
-    };
-  }
+    const returnWallet = normalizeEvmAddress(
+      order.originDepositWalletAddress ||
+        state.verifiedOriginBep20Wallet ||
+        state.kyc.bep20WalletAddress ||
+        order.initiatorWalletAddress
+    );
+    if (!returnWallet) {
+      return {
+        error: `No valid BEP20 Return Destination Wallet found for ${state.user.tradeEngineUid}. Ensure the member deposited via BEP20 or saved a valid 0x... BP20 wallet in KYC.`,
+      };
+    }
 
-  const config = await ensureBscTreasuryConfigLoaded();
-  inFlightPayoutOrderIds.add(order.id);
-  try {
-    if (payload.manualTxHash && payload.manualTxHash.trim()) {
-      const cleanManualHash = payload.manualTxHash.trim().toLowerCase();
-      // Prevent reusing a payout TxHash across two different orders
-      for (const rec of Object.values(db.usersByEmail)) {
-        const used = (rec.state.fixedInvestments || []).find(
-          (o) => o.payoutTxHash && o.payoutTxHash.toLowerCase() === cleanManualHash
-        );
-        if (used) {
-          return {
-            error: `Payout TxHash ${cleanManualHash.slice(0, 14)}... is already recorded on contract ${used.contractNumber}.`,
-          };
+    const config = await ensureBscTreasuryConfigLoaded();
+    inFlightPayoutOrderIds.add(order.id);
+    try {
+      if (payload.manualTxHash && payload.manualTxHash.trim()) {
+        const cleanManualHash = payload.manualTxHash.trim().toLowerCase();
+        // Prevent reusing a payout TxHash across two different orders
+        for (const rec of Object.values(db.usersByEmail)) {
+          const used = (rec.state.fixedInvestments || []).find(
+            (o) => o.payoutTxHash && o.payoutTxHash.toLowerCase() === cleanManualHash
+          );
+          if (used) {
+            return {
+              error: `Payout TxHash ${cleanManualHash.slice(0, 14)}... is already recorded on contract ${used.contractNumber}.`,
+            };
+          }
         }
+
+        const verifyRes = await verifyBep20UsdtTransferOnChain(
+          config,
+          cleanManualHash,
+          returnWallet,
+          Math.max(0.01, Number((order.netReturnUsdt - 0.05).toFixed(2)))
+        );
+        if (!verifyRes.ok) {
+          return { error: verifyRes.error };
+        }
+
+        syncAllNetworkMetrics(db);
+        executeOrderSettlementInternal(db, record, order, {
+          txHash: verifyRes.data.txHash,
+          destinationAddress: returnWallet,
+          fromHotWallet: verifyRes.data.fromAddress,
+        });
+        syncAllNetworkMetrics(db);
+        await persistDb(db);
+
+        return {
+          order,
+          txHash: verifyRes.data.txHash,
+          destinationAddress: returnWallet,
+          amountUsdt: verifyRes.data.amountUsdt,
+          mode: 'MANUAL_VERIFIED',
+        };
       }
 
-      const verifyRes = await verifyBep20UsdtTransferOnChain(
+      // Automated / One-Click Payout via dedicated Server Hot Wallet Signer
+      const dispatchRes = await dispatchBep20UsdtPayoutFromHotWallet(
         config,
-        cleanManualHash,
         returnWallet,
-        Math.max(0.01, Number((order.netReturnUsdt - 0.05).toFixed(2)))
+        order.netReturnUsdt
       );
-      if (!verifyRes.ok) {
-        return { error: verifyRes.error };
+      if (!dispatchRes.ok) {
+        order.payoutStatus = 'PAYOUT_FAILED';
+        order.payoutError = dispatchRes.error;
+        await persistDb(db);
+        return { error: dispatchRes.error };
       }
 
       syncAllNetworkMetrics(db);
       executeOrderSettlementInternal(db, record, order, {
-        txHash: verifyRes.data.txHash,
+        txHash: dispatchRes.data.txHash,
         destinationAddress: returnWallet,
-        fromHotWallet: verifyRes.data.fromAddress,
+        fromHotWallet: dispatchRes.data.fromAddress,
       });
       syncAllNetworkMetrics(db);
       await persistDb(db);
 
       return {
         order,
-        txHash: verifyRes.data.txHash,
+        txHash: dispatchRes.data.txHash,
         destinationAddress: returnWallet,
-        amountUsdt: verifyRes.data.amountUsdt,
-        mode: 'MANUAL_VERIFIED',
+        amountUsdt: dispatchRes.data.amountUsdt,
+        mode: 'HOT_WALLET_AUTO',
       };
+    } finally {
+      inFlightPayoutOrderIds.delete(order.id);
     }
-
-    // Automated / One-Click Payout via dedicated Server Hot Wallet Signer
-    const dispatchRes = await dispatchBep20UsdtPayoutFromHotWallet(
-      config,
-      returnWallet,
-      order.netReturnUsdt
-    );
-    if (!dispatchRes.ok) {
-      order.payoutStatus = 'PAYOUT_FAILED';
-      order.payoutError = dispatchRes.error;
-      await persistDb(db);
-      return { error: dispatchRes.error };
-    }
-
-    syncAllNetworkMetrics(db);
-    executeOrderSettlementInternal(db, record, order, {
-      txHash: dispatchRes.data.txHash,
-      destinationAddress: returnWallet,
-      fromHotWallet: dispatchRes.data.fromAddress,
-    });
-    syncAllNetworkMetrics(db);
-    await persistDb(db);
-
-    return {
-      order,
-      txHash: dispatchRes.data.txHash,
-      destinationAddress: returnWallet,
-      amountUsdt: dispatchRes.data.amountUsdt,
-      mode: 'HOT_WALLET_AUTO',
-    };
-  } finally {
-    inFlightPayoutOrderIds.delete(order.id);
-  }
+  });
 }
 
 const lastFailedPayoutAttemptAt = new Map<string, number>();
@@ -6429,28 +7793,30 @@ export async function updateMemberBep20PayoutWallet(
     };
   }
 
-  const db = await ensureDbLoaded();
-  const email = db.emailById[userId];
-  if (!email || !db.usersByEmail[email]) {
-    return { error: 'Account not found.' };
-  }
-  const record = db.usersByEmail[email];
-  const state = hydrateUserState(record.state);
-
-  const nowIso = new Date().toISOString();
-  state.kyc.bep20WalletAddress = normalized;
-  state.kyc.walletUpdatedAt = nowIso;
-
-  // Attach the newly saved BEP20 wallet to any pending-wallet level commissions so Admin can immediately settle them
-  for (const entry of state.levelCommissions || []) {
-    if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
-      entry.payoutWalletAddress = normalized;
+  return withUserLock(userId, async () => {
+    const db = await ensureDbLoaded();
+    const email = db.emailById[userId];
+    if (!email || !db.usersByEmail[email]) {
+      return { error: 'Account not found.' };
     }
-  }
+    const record = db.usersByEmail[email];
+    const state = hydrateUserState(record.state);
 
-  record.state = state;
-  await persistDb(db);
-  return { state, bep20WalletAddress: normalized };
+    const nowIso = new Date().toISOString();
+    state.kyc.bep20WalletAddress = normalized;
+    state.kyc.walletUpdatedAt = nowIso;
+
+    // Attach the newly saved BEP20 wallet to any pending-wallet level commissions so Admin can immediately settle them
+    for (const entry of state.levelCommissions || []) {
+      if (entry.status === 'PENDING_WALLET' && !entry.payoutWalletAddress) {
+        entry.payoutWalletAddress = normalized;
+      }
+    }
+
+    record.state = state;
+    await persistDb(db);
+    return { state, bep20WalletAddress: normalized };
+  });
 }
 
 export async function runAutoOnChainLevelRoiPayoutWorker(): Promise<{
@@ -6591,122 +7957,184 @@ export async function adminExecuteLevelRoiPayout(
     }
   | { error: string }
 > {
-  const db = await ensureDbLoaded();
-  if (!isSuperAdminInDb(db, adminUserId)) {
+  const preCheckDb = await ensureDbLoaded();
+  if (!isSuperAdminInDb(preCheckDb, adminUserId)) {
     return { error: 'Super Admin UID authorization required.' };
   }
-
-  const email = db.emailById[payload.recipientUserId];
-  if (!email || !db.usersByEmail[email]) {
-    return { error: 'Recipient member account not found.' };
-  }
-  const record = db.usersByEmail[email];
-  const state = hydrateUserState(record.state);
-  const entry = (state.levelCommissions || []).find((c) => c.id === payload.commissionId);
-  if (!entry) {
-    return { error: 'Level ROI-on-ROI commission entry not found.' };
-  }
-  if (entry.status === 'CREDITED' && (entry.payoutStatus === 'ONCHAIN_PAID' || entry.payoutStatus === 'MANUAL_PAID')) {
-    return { error: `Level ROI commission ${entry.txNumber} has already been settled.` };
-  }
-  if (inFlightLevelPayoutIds.has(entry.id)) {
-    return { error: `Payout for ${entry.txNumber} is currently in progress.` };
-  }
-
-  const resolvedWallet =
-    normalizeEvmAddress(payload.targetWalletAddress) ||
-    normalizeEvmAddress(entry.payoutWalletAddress) ||
-    resolveMemberRealBep20Wallet(state);
-
-  const config = await ensureBscTreasuryConfigLoaded();
-  inFlightLevelPayoutIds.add(entry.id);
-  try {
-    if (payload.mode === 'MANUAL_MARK_PAID') {
-      const paidIso = new Date().toISOString();
-      const manualRef = (payload.manualNote || '').trim() || `ADMIN-MANUAL-${entry.txNumber}`;
-      const destLabel = resolvedWallet || state.user.tradeEngineUid;
-
-      entry.status = 'CREDITED';
-      entry.payoutStatus = 'MANUAL_PAID';
-      entry.payoutWalletAddress = resolvedWallet || entry.payoutWalletAddress;
-      entry.payoutPaidAt = paidIso;
-      entry.payoutError = undefined;
-      entry.manualPaymentRef = manualRef;
-      entry.note = `Manually paid by Admin (${manualRef})`;
-
-      state.networkStats.totalLevelCommissionUsdt = Number(
-        ((state.networkStats.totalLevelCommissionUsdt || 0) + entry.netCommissionUsdt).toFixed(2)
-      );
-      state.referralEarningsUsd = Number(
-        ((state.referralEarningsUsd || 0) + entry.netCommissionUsdt).toFixed(2)
-      );
-      state.walletTransactions.unshift({
-        id: `wtx-${crypto.randomUUID()}`,
-        txNumber: entry.txNumber || generateOrderNumber('LVR'),
-        action: 'WITHDRAW',
-        gateway: 'LEVEL_ROI_MANUAL_PAYOUT',
-        asset: 'USDT',
-        networkOrMethod: `Admin Manual L${entry.level} ROI-on-ROI (${entry.commissionPct}%) · ${entry.fromUid}`,
-        amount: entry.grossCommissionUsdt,
-        fee: entry.adminFeeUsdt,
-        netAmount: entry.netCommissionUsdt,
-        destinationAddress: destLabel,
-        txHashOrRef: manualRef,
-        onChainVerified: false,
-        status: 'COMPLETED',
-        createdAt: paidIso,
-      });
-
-      syncAllNetworkMetrics(db);
-      await persistDb(db);
-      return {
-        commission: entry,
-        mode: 'MANUAL_MARK_PAID',
-        destinationAddress: destLabel,
-        amountUsdt: entry.netCommissionUsdt,
-      };
+  return withUserLock(payload.recipientUserId, async () => {
+    const db = await ensureDbLoaded(isCloudSqlConfigured());
+    if (!isSuperAdminInDb(db, adminUserId)) {
+      return { error: 'Super Admin UID authorization required.' };
     }
 
-    if (!resolvedWallet) {
-      return {
-        error: `No valid BEP20 (0x...) wallet address found for ${state.user.tradeEngineUid}. Enter a 0x... destination wallet or use "Mark Manual Paid" if settled off-chain.`,
-      };
+    const email = db.emailById[payload.recipientUserId];
+    if (!email || !db.usersByEmail[email]) {
+      return { error: 'Recipient member account not found.' };
+    }
+    const record = db.usersByEmail[email];
+    const state = hydrateUserState(record.state);
+    const entry = (state.levelCommissions || []).find((c) => c.id === payload.commissionId);
+    if (!entry) {
+      return { error: 'Level ROI-on-ROI commission entry not found.' };
+    }
+    if (entry.status === 'CREDITED' && (entry.payoutStatus === 'ONCHAIN_PAID' || entry.payoutStatus === 'MANUAL_PAID')) {
+      return { error: `Level ROI commission ${entry.txNumber} has already been settled.` };
+    }
+    if (inFlightLevelPayoutIds.has(entry.id)) {
+      return { error: `Payout for ${entry.txNumber} is currently in progress.` };
     }
 
-    if (payload.mode === 'MANUAL_TXHASH') {
-      const cleanHash = (payload.manualTxHash || '').trim().toLowerCase();
-      if (!cleanHash) {
-        return { error: 'Please paste a valid 0x... BNB Smart Chain transaction hash.' };
-      }
-      for (const rec of Object.values(db.usersByEmail)) {
-        const dup = (rec.state.levelCommissions || []).find(
-          (c) => c.payoutTxHash && c.payoutTxHash.toLowerCase() === cleanHash
+    const resolvedWallet =
+      normalizeEvmAddress(payload.targetWalletAddress) ||
+      normalizeEvmAddress(entry.payoutWalletAddress) ||
+      resolveMemberRealBep20Wallet(state);
+
+    const config = await ensureBscTreasuryConfigLoaded();
+    inFlightLevelPayoutIds.add(entry.id);
+    try {
+      if (payload.mode === 'MANUAL_MARK_PAID') {
+        const paidIso = new Date().toISOString();
+        const manualRef = (payload.manualNote || '').trim() || `ADMIN-MANUAL-${entry.txNumber}`;
+        const destLabel = resolvedWallet || state.user.tradeEngineUid;
+
+        entry.status = 'CREDITED';
+        entry.payoutStatus = 'MANUAL_PAID';
+        entry.payoutWalletAddress = resolvedWallet || entry.payoutWalletAddress;
+        entry.payoutPaidAt = paidIso;
+        entry.payoutError = undefined;
+        entry.manualPaymentRef = manualRef;
+        entry.note = `Manually paid by Admin (${manualRef})`;
+
+        state.networkStats.totalLevelCommissionUsdt = Number(
+          ((state.networkStats.totalLevelCommissionUsdt || 0) + entry.netCommissionUsdt).toFixed(2)
         );
-        if (dup) {
-          return {
-            error: `Payout TxHash ${cleanHash.slice(0, 14)}... is already recorded on commission ${dup.txNumber}.`,
-          };
-        }
+        state.referralEarningsUsd = Number(
+          ((state.referralEarningsUsd || 0) + entry.netCommissionUsdt).toFixed(2)
+        );
+        state.walletTransactions.unshift({
+          id: `wtx-${crypto.randomUUID()}`,
+          txNumber: entry.txNumber || generateOrderNumber('LVR'),
+          action: 'WITHDRAW',
+          gateway: 'LEVEL_ROI_MANUAL_PAYOUT',
+          asset: 'USDT',
+          networkOrMethod: `Admin Manual L${entry.level} ROI-on-ROI (${entry.commissionPct}%) · ${entry.fromUid}`,
+          amount: entry.grossCommissionUsdt,
+          fee: entry.adminFeeUsdt,
+          netAmount: entry.netCommissionUsdt,
+          destinationAddress: destLabel,
+          txHashOrRef: manualRef,
+          onChainVerified: false,
+          status: 'COMPLETED',
+          createdAt: paidIso,
+        });
+
+        syncAllNetworkMetrics(db);
+        await persistDb(db);
+        return {
+          commission: entry,
+          mode: 'MANUAL_MARK_PAID',
+          destinationAddress: destLabel,
+          amountUsdt: entry.netCommissionUsdt,
+        };
       }
 
-      const verifyRes = await verifyBep20UsdtTransferOnChain(
+      if (!resolvedWallet) {
+        return {
+          error: `No valid BEP20 (0x...) wallet address found for ${state.user.tradeEngineUid}. Enter a 0x... destination wallet or use "Mark Manual Paid" if settled off-chain.`,
+        };
+      }
+
+      if (payload.mode === 'MANUAL_TXHASH') {
+        const cleanHash = (payload.manualTxHash || '').trim().toLowerCase();
+        if (!cleanHash) {
+          return { error: 'Please paste a valid 0x... BNB Smart Chain transaction hash.' };
+        }
+        for (const rec of Object.values(db.usersByEmail)) {
+          const dup = (rec.state.levelCommissions || []).find(
+            (c) => c.payoutTxHash && c.payoutTxHash.toLowerCase() === cleanHash
+          );
+          if (dup) {
+            return {
+              error: `Payout TxHash ${cleanHash.slice(0, 14)}... is already recorded on commission ${dup.txNumber}.`,
+            };
+          }
+        }
+
+        const verifyRes = await verifyBep20UsdtTransferOnChain(
+          config,
+          cleanHash,
+          resolvedWallet,
+          Math.max(0.01, Number((entry.netCommissionUsdt - 0.05).toFixed(2)))
+        );
+        if (!verifyRes.ok) {
+          return { error: verifyRes.error };
+        }
+
+        const paidIso = new Date().toISOString();
+        entry.status = 'CREDITED';
+        entry.payoutStatus = 'ONCHAIN_PAID';
+        entry.payoutWalletAddress = resolvedWallet;
+        entry.payoutTxHash = verifyRes.data.txHash;
+        entry.payoutPaidAt = paidIso;
+        entry.payoutError = undefined;
+        entry.note = `Admin verified BEP20 Level ${entry.level} (${entry.commissionPct}%) ROI-on-ROI payout to ${resolvedWallet.slice(0, 8)}...${resolvedWallet.slice(-6)}`;
+
+        state.networkStats.totalLevelCommissionUsdt = Number(
+          ((state.networkStats.totalLevelCommissionUsdt || 0) + entry.netCommissionUsdt).toFixed(2)
+        );
+        state.referralEarningsUsd = Number(
+          ((state.referralEarningsUsd || 0) + entry.netCommissionUsdt).toFixed(2)
+        );
+        state.walletTransactions.unshift({
+          id: `wtx-${crypto.randomUUID()}`,
+          txNumber: entry.txNumber || generateOrderNumber('LVR'),
+          action: 'WITHDRAW',
+          gateway: 'LEVEL_ROI_ONCHAIN_PAYOUT',
+          asset: 'USDT',
+          networkOrMethod: `Verified L${entry.level} ROI-on-ROI (${entry.commissionPct}%) BEP20 · ${entry.fromUid}`,
+          amount: entry.grossCommissionUsdt,
+          fee: entry.adminFeeUsdt,
+          netAmount: entry.netCommissionUsdt,
+          destinationAddress: resolvedWallet,
+          senderWalletAddress: verifyRes.data.fromAddress,
+          txHashOrRef: verifyRes.data.txHash,
+          onChainVerified: true,
+          status: 'COMPLETED',
+          createdAt: paidIso,
+        });
+
+        syncAllNetworkMetrics(db);
+        await persistDb(db);
+        return {
+          commission: entry,
+          mode: 'MANUAL_TXHASH',
+          txHash: verifyRes.data.txHash,
+          destinationAddress: resolvedWallet,
+          amountUsdt: verifyRes.data.amountUsdt,
+        };
+      }
+
+      // HOT_WALLET_AUTO
+      const dispatchRes = await dispatchBep20UsdtPayoutFromHotWallet(
         config,
-        cleanHash,
         resolvedWallet,
-        Math.max(0.01, Number((entry.netCommissionUsdt - 0.05).toFixed(2)))
+        entry.netCommissionUsdt
       );
-      if (!verifyRes.ok) {
-        return { error: verifyRes.error };
+      if (!dispatchRes.ok) {
+        entry.payoutStatus = 'PAYOUT_FAILED';
+        entry.payoutError = dispatchRes.error;
+        await persistDb(db);
+        return { error: dispatchRes.error };
       }
 
       const paidIso = new Date().toISOString();
       entry.status = 'CREDITED';
       entry.payoutStatus = 'ONCHAIN_PAID';
       entry.payoutWalletAddress = resolvedWallet;
-      entry.payoutTxHash = verifyRes.data.txHash;
+      entry.payoutTxHash = dispatchRes.data.txHash;
       entry.payoutPaidAt = paidIso;
       entry.payoutError = undefined;
-      entry.note = `Admin verified BEP20 Level ${entry.level} (${entry.commissionPct}%) ROI-on-ROI payout to ${resolvedWallet.slice(0, 8)}...${resolvedWallet.slice(-6)}`;
+      entry.note = `Admin 1-click Hot Wallet BEP20 payout for Level ${entry.level} (${entry.commissionPct}%) ROI-on-ROI to ${resolvedWallet.slice(0, 8)}...${resolvedWallet.slice(-6)}`;
 
       state.networkStats.totalLevelCommissionUsdt = Number(
         ((state.networkStats.totalLevelCommissionUsdt || 0) + entry.netCommissionUsdt).toFixed(2)
@@ -6720,13 +8148,13 @@ export async function adminExecuteLevelRoiPayout(
         action: 'WITHDRAW',
         gateway: 'LEVEL_ROI_ONCHAIN_PAYOUT',
         asset: 'USDT',
-        networkOrMethod: `Verified L${entry.level} ROI-on-ROI (${entry.commissionPct}%) BEP20 · ${entry.fromUid}`,
+        networkOrMethod: `Hot Wallet L${entry.level} ROI-on-ROI (${entry.commissionPct}%) BEP20 · ${entry.fromUid}`,
         amount: entry.grossCommissionUsdt,
         fee: entry.adminFeeUsdt,
         netAmount: entry.netCommissionUsdt,
         destinationAddress: resolvedWallet,
-        senderWalletAddress: verifyRes.data.fromAddress,
-        txHashOrRef: verifyRes.data.txHash,
+        senderWalletAddress: dispatchRes.data.fromAddress,
+        txHashOrRef: dispatchRes.data.txHash,
         onChainVerified: true,
         status: 'COMPLETED',
         createdAt: paidIso,
@@ -6736,71 +8164,15 @@ export async function adminExecuteLevelRoiPayout(
       await persistDb(db);
       return {
         commission: entry,
-        mode: 'MANUAL_TXHASH',
-        txHash: verifyRes.data.txHash,
+        mode: 'HOT_WALLET_AUTO',
+        txHash: dispatchRes.data.txHash,
         destinationAddress: resolvedWallet,
-        amountUsdt: verifyRes.data.amountUsdt,
+        amountUsdt: dispatchRes.data.amountUsdt,
       };
+    } finally {
+      inFlightLevelPayoutIds.delete(entry.id);
     }
-
-    // HOT_WALLET_AUTO
-    const dispatchRes = await dispatchBep20UsdtPayoutFromHotWallet(
-      config,
-      resolvedWallet,
-      entry.netCommissionUsdt
-    );
-    if (!dispatchRes.ok) {
-      entry.payoutStatus = 'PAYOUT_FAILED';
-      entry.payoutError = dispatchRes.error;
-      await persistDb(db);
-      return { error: dispatchRes.error };
-    }
-
-    const paidIso = new Date().toISOString();
-    entry.status = 'CREDITED';
-    entry.payoutStatus = 'ONCHAIN_PAID';
-    entry.payoutWalletAddress = resolvedWallet;
-    entry.payoutTxHash = dispatchRes.data.txHash;
-    entry.payoutPaidAt = paidIso;
-    entry.payoutError = undefined;
-    entry.note = `Admin 1-click Hot Wallet BEP20 payout for Level ${entry.level} (${entry.commissionPct}%) ROI-on-ROI to ${resolvedWallet.slice(0, 8)}...${resolvedWallet.slice(-6)}`;
-
-    state.networkStats.totalLevelCommissionUsdt = Number(
-      ((state.networkStats.totalLevelCommissionUsdt || 0) + entry.netCommissionUsdt).toFixed(2)
-    );
-    state.referralEarningsUsd = Number(
-      ((state.referralEarningsUsd || 0) + entry.netCommissionUsdt).toFixed(2)
-    );
-    state.walletTransactions.unshift({
-      id: `wtx-${crypto.randomUUID()}`,
-      txNumber: entry.txNumber || generateOrderNumber('LVR'),
-      action: 'WITHDRAW',
-      gateway: 'LEVEL_ROI_ONCHAIN_PAYOUT',
-      asset: 'USDT',
-      networkOrMethod: `Hot Wallet L${entry.level} ROI-on-ROI (${entry.commissionPct}%) BEP20 · ${entry.fromUid}`,
-      amount: entry.grossCommissionUsdt,
-      fee: entry.adminFeeUsdt,
-      netAmount: entry.netCommissionUsdt,
-      destinationAddress: resolvedWallet,
-      senderWalletAddress: dispatchRes.data.fromAddress,
-      txHashOrRef: dispatchRes.data.txHash,
-      onChainVerified: true,
-      status: 'COMPLETED',
-      createdAt: paidIso,
-    });
-
-    syncAllNetworkMetrics(db);
-    await persistDb(db);
-    return {
-      commission: entry,
-      mode: 'HOT_WALLET_AUTO',
-      txHash: dispatchRes.data.txHash,
-      destinationAddress: resolvedWallet,
-      amountUsdt: dispatchRes.data.amountUsdt,
-    };
-  } finally {
-    inFlightLevelPayoutIds.delete(entry.id);
-  }
+  });
 }
 
 

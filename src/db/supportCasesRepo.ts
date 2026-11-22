@@ -8,7 +8,7 @@ import type {
   SupportCaseStatus,
   SupportChatMessage,
 } from '../types/trading.ts';
-import { db, isCloudSqlConfigured } from './index.ts';
+import { db, isCloudSqlConfigured, withPgRetry } from './index.ts';
 import { teSupportCases } from './schema.ts';
 
 const LOCAL_CASES_PATH = path.resolve(process.cwd(), 'data', 'support_cases.json');
@@ -85,7 +85,7 @@ export async function createSupportCaseRecord(params: {
       userEmail: params.userEmail,
       status: 'OPEN',
       category: params.category || 'GENERAL_INQUIRY',
-      subject: params.subject || 'Leena Chatbot Escalation',
+      subject: params.subject || 'Lucia Chatbot Escalation',
       question: params.question,
       transcript: params.transcript,
       accountSnapshot: params.accountSnapshot,
@@ -102,28 +102,30 @@ export async function createSupportCaseRecord(params: {
   }
 
   try {
-    const [inserted] = await db
-      .insert(teSupportCases)
-      .values({
-        id,
-        caseNumber,
-        userId: params.userId,
-        userUid: params.userUid,
-        userName: params.userName,
-        userEmail: params.userEmail,
-        status: 'OPEN',
-        category: params.category || 'GENERAL_INQUIRY',
-        subject: params.subject || 'Leena Chatbot Escalation',
-        question: params.question,
-        transcriptJson: params.transcript,
-        accountSnapshotJson: params.accountSnapshot,
-        adminResolutionNote: null,
-        resolvedByUid: null,
-        createdAt: now,
-        updatedAt: now,
-        resolvedAt: null,
-      })
-      .returning();
+    const [inserted] = await withPgRetry(() =>
+      db
+        .insert(teSupportCases)
+        .values({
+          id,
+          caseNumber,
+          userId: params.userId,
+          userUid: params.userUid,
+          userName: params.userName,
+          userEmail: params.userEmail,
+          status: 'OPEN',
+          category: params.category || 'GENERAL_INQUIRY',
+          subject: params.subject || 'Lucia Chatbot Escalation',
+          question: params.question,
+          transcriptJson: params.transcript,
+          accountSnapshotJson: params.accountSnapshot,
+          adminResolutionNote: null,
+          resolvedByUid: null,
+          createdAt: now,
+          updatedAt: now,
+          resolvedAt: null,
+        })
+        .returning()
+    );
     return mapPgRowToRecord(inserted);
   } catch (error) {
     console.error('Database write failed while creating support case:', error);
@@ -139,11 +141,13 @@ export async function listSupportCasesByUser(userId: string): Promise<SupportCas
   }
 
   try {
-    const rows = await db
-      .select()
-      .from(teSupportCases)
-      .where(eq(teSupportCases.userId, userId))
-      .orderBy(desc(teSupportCases.updatedAt));
+    const rows = await withPgRetry(() =>
+      db
+        .select()
+        .from(teSupportCases)
+        .where(eq(teSupportCases.userId, userId))
+        .orderBy(desc(teSupportCases.updatedAt))
+    );
     return rows.map(mapPgRowToRecord);
   } catch (error) {
     console.error('Database query failed while loading user support cases:', error);
@@ -159,10 +163,9 @@ export async function listAllSupportCases(): Promise<SupportCaseRecord[]> {
   }
 
   try {
-    const rows = await db
-      .select()
-      .from(teSupportCases)
-      .orderBy(desc(teSupportCases.updatedAt));
+    const rows = await withPgRetry(() =>
+      db.select().from(teSupportCases).orderBy(desc(teSupportCases.updatedAt))
+    );
     return rows.map(mapPgRowToRecord);
   } catch (error) {
     console.error('Database query failed while loading all support cases:', error);
@@ -198,20 +201,52 @@ export async function resolveSupportCase(params: {
   }
 
   try {
-    const [updated] = await db
-      .update(teSupportCases)
-      .set({
-        status: params.status,
-        adminResolutionNote: params.adminResolutionNote.trim(),
-        resolvedByUid: params.resolvedByUid,
-        updatedAt: now,
-        ...(resolvedAt ? { resolvedAt } : {}),
-      })
-      .where(eq(teSupportCases.caseNumber, cleanCase))
-      .returning();
+    const [updated] = await withPgRetry(() =>
+      db
+        .update(teSupportCases)
+        .set({
+          status: params.status,
+          adminResolutionNote: params.adminResolutionNote.trim(),
+          resolvedByUid: params.resolvedByUid,
+          updatedAt: now,
+          ...(resolvedAt ? { resolvedAt } : {}),
+        })
+        .where(eq(teSupportCases.caseNumber, cleanCase))
+        .returning()
+    );
     return updated ? mapPgRowToRecord(updated) : null;
   } catch (error) {
     console.error('Database update failed while resolving support case:', error);
     throw new Error('Failed to update support case. Please try again later.', { cause: error });
   }
 }
+
+export async function deleteSupportCasesByUserInStore(userId: string): Promise<void> {
+  if (!isCloudSqlConfigured()) {
+    const remaining = loadLocalCases().filter((c) => c.userId !== userId);
+    saveLocalCases(remaining);
+    return;
+  }
+  try {
+    await withPgRetry(() =>
+      db.delete(teSupportCases).where(eq(teSupportCases.userId, userId))
+    );
+  } catch (error) {
+    console.error('Database delete failed while clearing user support cases:', error);
+    throw new Error('Failed to clear user support cases.', { cause: error });
+  }
+}
+
+export async function deleteAllSupportCasesInStore(): Promise<void> {
+  if (!isCloudSqlConfigured()) {
+    saveLocalCases([]);
+    return;
+  }
+  try {
+    await withPgRetry(() => db.delete(teSupportCases));
+  } catch (error) {
+    console.error('Database delete failed while clearing all support cases:', error);
+    throw new Error('Failed to clear support cases.', { cause: error });
+  }
+}
+

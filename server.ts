@@ -26,10 +26,13 @@ import {
   adminForceSettleYieldOrder,
   adminGetBscTreasuryStatus,
   adminManageUser,
+  adminPerformDataReset,
   adminUpdateBscTreasuryConfig,
   adminUpdateGlobalBusinessPlan,
+  adminUpdateGoogleAuthenticatorToggle,
   authenticateWithFirebaseUser,
   cancelUserOrder,
+  claimRankPeriodicBonus,
   claimRankReward,
   claimReward,
   closeFuturesPosition,
@@ -48,7 +51,9 @@ import {
   getLeenaUserAccountSnapshot,
   getMemberReferralTree,
   getOptionsChain,
+  getPlatformDataResetStatus,
   getStoreRevision,
+  getSuperAdminPasswordControlStatus,
   getUserKycDocuments,
   getUserStateById,
   invalidateAdminSnapshotCache,
@@ -61,6 +66,8 @@ import {
   placeUserOrder,
   recoverAccountOrResetPassword,
   registerPublicUser,
+  resetMemberAccountData,
+  resetSuperAdminPassword,
   revokeApiKey,
   revokeSessionToken,
   runAutoOnChainLevelRoiPayoutWorker,
@@ -205,9 +212,27 @@ function createSlidingRateLimiter(maxRequests: number, windowMs: number, message
 }
 
 const authRateLimiter = createSlidingRateLimiter(
-  20,
+  15,
   5 * 60 * 1000,
   'Too many authentication attempts. Please wait a few minutes and try again.'
+);
+
+const sensitiveActionLimiter = createSlidingRateLimiter(
+  20,
+  5 * 60 * 1000,
+  'Too many verification attempts. Please wait a few minutes before trying again.'
+);
+
+const rpcReadLimiter = createSlidingRateLimiter(
+  30,
+  60 * 1000,
+  'Too many blockchain balance lookups. Please wait a moment.'
+);
+
+const aiChatRateLimiter = createSlidingRateLimiter(
+  25,
+  5 * 60 * 1000,
+  'Too many chat requests. Please wait a minute before sending another message.'
 );
 
 const mutationRateLimiter = createSlidingRateLimiter(
@@ -215,6 +240,33 @@ const mutationRateLimiter = createSlidingRateLimiter(
   60 * 1000,
   'Rate limit exceeded. Please slow down your requests.'
 );
+
+function isSameOriginHeader(req: express.Request): boolean {
+  const originHeader = req.headers.origin;
+  if (!originHeader) return true;
+  try {
+    const originHost = new URL(originHeader).host.toLowerCase();
+    const requestHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (requestHost && originHost === requestHost) {
+      return true;
+    }
+    if (process.env.APP_URL) {
+      try {
+        if (new URL(process.env.APP_URL).host.toLowerCase() === originHost) {
+          return true;
+        }
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function isSafeKycDataUrl(raw: unknown): boolean {
   if (raw === undefined || raw === null || raw === '') return true;
@@ -226,25 +278,34 @@ function isSafeKycDataUrl(raw: unknown): boolean {
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
-  // Security headers (iframe-compatible for AI Studio preview)
+  // Security headers (iframe-compatible for AI Studio preview, popup-compatible for Firebase OAuth)
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
     res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    if (isProduction || req.secure || req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store, max-age=0');
     }
     next();
   });
 
-  app.use(express.json({ limit: '4mb' }));
+  // Allow larger JSON payload strictly for KYC base64 uploads; tighten all other endpoints to 128kb
+  app.use('/api/kyc/submit', express.json({ limit: '4mb' }));
+  app.use(express.json({ limit: '128kb' }));
 
-  // Lightweight gzip compression for JSON & text assets (> 1 KB)
+  // Adaptive Brotli / Gzip compression for JSON payloads (> 1 KB)
   app.use((req, res, next) => {
     const acceptEncoding = String(req.headers['accept-encoding'] || '');
-    if (!acceptEncoding.includes('gzip')) {
+    const useBrotli = /\bbr\b/i.test(acceptEncoding);
+    const useGzip = /\bgzip\b/i.test(acceptEncoding);
+    if (!useBrotli && !useGzip) {
       next();
       return;
     }
@@ -256,9 +317,14 @@ async function startServer() {
       if (raw.length < 1024) {
         return origJson(body);
       }
-      const compressed = zlib.gzipSync(raw, { level: 4 });
+      const encoding = useBrotli ? 'br' : 'gzip';
+      const compressed = useBrotli
+        ? zlib.brotliCompressSync(raw, {
+            params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+          })
+        : zlib.gzipSync(raw, { level: 4 });
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
-      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Encoding', encoding);
       res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('Content-Length', String(compressed.length));
       return res.end(compressed);
@@ -275,9 +341,19 @@ async function startServer() {
     next();
   });
 
-  // Rate limit mutating API endpoints
+  // Cookie-CSRF origin check & rate limiting on mutating API endpoints
   app.use('/api', (req, res, next) => {
-    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
+    if (
+      req.method === 'POST' ||
+      req.method === 'PUT' ||
+      req.method === 'DELETE' ||
+      req.method === 'PATCH'
+    ) {
+      const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+      if (!hasBearer && req.headers.origin && !isSameOriginHeader(req)) {
+        res.status(403).json({ error: 'Cross-origin request rejected.' });
+        return;
+      }
       mutationRateLimiter(req, res, next);
       return;
     }
@@ -435,6 +511,66 @@ async function startServer() {
     }
   });
 
+  app.get('/api/auth/admin-reset/status', (_req, res) => {
+    res.json(getSuperAdminPasswordControlStatus());
+  });
+
+  app.post('/api/auth/admin-reset', authRateLimiter, sensitiveActionLimiter, async (req, res) => {
+    try {
+      const { resetKey, newPassword, confirmPassword } = req.body ?? {};
+      const result = await resetSuperAdminPassword({
+        method: 'RESET_KEY',
+        resetKey: resetKey !== undefined ? String(resetKey) : '',
+        newPassword: String(newPassword ?? ''),
+        confirmPassword: String(confirmPassword ?? ''),
+      });
+      if ('error' in result) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      clearSessionCookie(res);
+      res.json(result);
+    } catch (error) {
+      console.error('Admin password reset route error:', error);
+      res.status(500).json({ error: 'Unable to reset Super Admin password right now.' });
+    }
+  });
+
+  app.post('/api/admin/password/reset', sensitiveActionLimiter, async (req, res) => {
+    try {
+      const userId = await requireUserId(req, res);
+      if (!userId) return;
+      const callerState = await getUserStateById(userId);
+      if (
+        !callerState ||
+        (callerState.user.role !== 'SUPER_ADMIN' &&
+          callerState.user.tradeEngineUid !== SUPER_ADMIN_UID)
+      ) {
+        res.status(403).json({ error: 'Super Admin UID authorization required.' });
+        return;
+      }
+      const { method, resetKey, currentPassword, newPassword, confirmPassword } = req.body ?? {};
+      const useResetKey = method === 'RESET_KEY';
+      const result = await resetSuperAdminPassword({
+        method: useResetKey ? 'RESET_KEY' : 'CURRENT_PASSWORD',
+        resetKey: resetKey !== undefined ? String(resetKey) : undefined,
+        currentPassword: currentPassword !== undefined ? String(currentPassword) : undefined,
+        callerUserId: userId,
+        newPassword: String(newPassword ?? ''),
+        confirmPassword: String(confirmPassword ?? ''),
+      });
+      if ('error' in result) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      clearSessionCookie(res);
+      res.json(result);
+    } catch (error) {
+      console.error('Authenticated admin password reset route error:', error);
+      res.status(500).json({ error: 'Unable to update Super Admin password right now.' });
+    }
+  });
+
   app.post('/api/auth/logout', (req, res) => {
     const token = extractToken(req);
     revokeSessionToken(token);
@@ -460,6 +596,7 @@ async function startServer() {
 
   // --- Live Market Data Routes (instant in-memory / SWR cached) ---
   app.get('/api/market/tickers', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=2, stale-while-revalidate=4');
     res.json(getAllTickers());
   });
 
@@ -468,6 +605,7 @@ async function startServer() {
       const symbol = String(req.query.symbol || 'BTCUSDT');
       const interval = String(req.query.interval || '15m');
       const candles = await getKlines(symbol, interval, 96);
+      res.setHeader('Cache-Control', 'public, max-age=5, stale-while-revalidate=10');
       res.json({ symbol: symbol.toUpperCase(), interval, candles });
     } catch (error) {
       console.error('Market klines error:', error);
@@ -479,6 +617,7 @@ async function startServer() {
     try {
       const symbol = String(req.query.symbol || 'BTCUSDT');
       const book = await getOrderBook(symbol);
+      res.setHeader('Cache-Control', 'public, max-age=2, stale-while-revalidate=4');
       res.json(book);
     } catch (error) {
       console.error('Market depth error:', error);
@@ -488,6 +627,7 @@ async function startServer() {
 
   app.get('/api/market/trades', (req, res) => {
     const symbol = String(req.query.symbol || 'BTCUSDT');
+    res.setHeader('Cache-Control', 'public, max-age=2, stale-while-revalidate=4');
     res.json({ symbol: symbol.toUpperCase(), trades: getRecentMarketTrades(symbol) });
   });
 
@@ -740,13 +880,14 @@ async function startServer() {
     }
   });
 
-  app.post('/api/kyc/authenticator/setup', async (req, res) => {
+  app.post('/api/kyc/authenticator/setup', sensitiveActionLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
       const result = await setupKycAuthenticator(userId);
       if ('error' in result) {
-        res.status(400).json({ error: result.error });
+        const status = result.error.includes('disabled by Platform Administrator') ? 403 : 400;
+        res.status(status).json({ error: result.error });
         return;
       }
       res.json(result);
@@ -756,13 +897,14 @@ async function startServer() {
     }
   });
 
-  app.post('/api/kyc/authenticator/confirm', async (req, res) => {
+  app.post('/api/kyc/authenticator/confirm', sensitiveActionLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
       const result = await confirmKycAuthenticator(userId, String(req.body?.totpCode ?? ''));
       if ('error' in result) {
-        res.status(400).json({ error: result.error });
+        const status = result.error.includes('disabled by Platform Administrator') ? 403 : 400;
+        res.status(status).json({ error: result.error });
         return;
       }
       res.json({ state: sanitizeStateForClient(result.state) });
@@ -772,7 +914,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/kyc/wallet/verify', async (req, res) => {
+  app.post('/api/kyc/wallet/verify', sensitiveActionLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
@@ -1098,7 +1240,7 @@ async function startServer() {
   });
 
   // Step 2: Real On-Chain BEP20 USDT Deposit Verification & Sender Origin Wallet Capture
-  app.post('/api/wallet/verify-bep20-deposit', async (req, res) => {
+  app.post('/api/wallet/verify-bep20-deposit', sensitiveActionLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
@@ -1122,7 +1264,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/wallet/bep20-balance', async (req, res) => {
+  app.get('/api/wallet/bep20-balance', rpcReadLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
@@ -1176,7 +1318,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/business-plan/invest-onchain', async (req, res) => {
+  app.post('/api/business-plan/invest-onchain', sensitiveActionLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
@@ -1233,6 +1375,32 @@ async function startServer() {
     } catch (error) {
       console.error('Rank claim route error:', error);
       res.status(500).json({ error: 'Unable to claim rank reward.' });
+    }
+  });
+
+  app.post('/api/business-plan/rank/claim-bonus', async (req, res) => {
+    try {
+      const userId = await requireUserId(req, res);
+      if (!userId) return;
+      const rankId = String(req.body?.rankId ?? '').trim();
+      const rawBonusType = String(req.body?.bonusType ?? 'WEEKLY').trim().toUpperCase();
+      if (!rankId) {
+        res.status(400).json({ error: 'Rank ID is required.' });
+        return;
+      }
+      if (rawBonusType !== 'WEEKLY' && rawBonusType !== 'DAILY') {
+        res.status(400).json({ error: 'Invalid bonusType. Must be WEEKLY or DAILY.' });
+        return;
+      }
+      const result = await claimRankPeriodicBonus(userId, rankId, rawBonusType);
+      if ('error' in result) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ ...result, state: sanitizeStateForClient(result.state) });
+    } catch (error) {
+      console.error('Rank periodic bonus claim route error:', error);
+      res.status(500).json({ error: 'Unable to claim rank periodic bonus from Hot Wallet.' });
     }
   });
 
@@ -1399,6 +1567,123 @@ async function startServer() {
     }
   });
 
+  app.post('/api/admin/security/authenticator-toggle', async (req, res) => {
+    try {
+      const userId = await requireUserId(req, res);
+      if (!userId) return;
+      const { enabled, rootUid } = req.body ?? {};
+      if (typeof enabled !== 'boolean') {
+        res.status(400).json({ error: 'Boolean "enabled" value is required.' });
+        return;
+      }
+      const result = await adminUpdateGoogleAuthenticatorToggle(userId, enabled);
+      if ('error' in result) {
+        res.status(403).json({ error: result.error });
+        return;
+      }
+      const snapshot = await getAdminBackOfficeSnapshot(userId, rootUid ? String(rootUid) : undefined);
+      if ('error' in snapshot) {
+        res.status(403).json({ error: snapshot.error });
+        return;
+      }
+      res.json({ googleAuthenticatorEnabled: result.enabled, snapshot });
+    } catch (error) {
+      console.error('Admin authenticator toggle route error:', error);
+      res.status(500).json({ error: 'Unable to update Google Authenticator visibility.' });
+    }
+  });
+
+  app.get('/api/data-reset/status', async (req, res) => {
+    const userId = await requireUserId(req, res);
+    if (!userId) return;
+    res.json(getPlatformDataResetStatus());
+  });
+
+  app.post('/api/member/data-reset', sensitiveActionLimiter, async (req, res) => {
+    try {
+      const userId = await requireUserId(req, res);
+      if (!userId) return;
+      const { resetKey, mode, confirmText } = req.body ?? {};
+      if (String(confirmText ?? '').trim().toUpperCase() !== 'RESET') {
+        res.status(400).json({ error: 'Please type RESET to confirm clearing your account data.' });
+        return;
+      }
+      const normalizedMode =
+        mode === 'FULL_MEMBER_DATA' ? 'FULL_MEMBER_DATA' : 'TRADING_AND_ACTIVITY';
+      const result = await resetMemberAccountData({
+        userId,
+        resetKey: String(resetKey ?? ''),
+        mode: normalizedMode,
+      });
+      if ('error' in result) {
+        res.status(403).json({ error: result.error });
+        return;
+      }
+      res.json({
+        mode: result.mode,
+        state: sanitizeStateForClient(result.state),
+      });
+    } catch (error) {
+      console.error('Member data reset route error:', error);
+      res.status(500).json({ error: 'Unable to reset member account data.' });
+    }
+  });
+
+  app.post('/api/admin/data-reset', sensitiveActionLimiter, async (req, res) => {
+    try {
+      const userId = await requireUserId(req, res);
+      if (!userId) return;
+      const { resetKey, mode, targetUid, resetPlatformConfigs, confirmText } = req.body ?? {};
+      const validModes = [
+        'RESET_MEMBER_DATA',
+        'DELETE_MEMBER_ACCOUNT',
+        'COMPLETE_PLATFORM_RESET',
+      ] as const;
+      if (!validModes.includes(mode)) {
+        res.status(400).json({ error: 'Select a valid Admin data reset option.' });
+        return;
+      }
+      const expectedConfirm =
+        mode === 'COMPLETE_PLATFORM_RESET'
+          ? 'COMPLETE RESET'
+          : mode === 'DELETE_MEMBER_ACCOUNT'
+          ? 'DELETE ACCOUNT'
+          : 'RESET MEMBER';
+      if (String(confirmText ?? '').trim().toUpperCase() !== expectedConfirm) {
+        res.status(400).json({
+          error: `Please type "${expectedConfirm}" to authorize this reset.`,
+        });
+        return;
+      }
+      const result = await adminPerformDataReset({
+        adminUserId: userId,
+        resetKey: String(resetKey ?? ''),
+        mode,
+        targetUid: targetUid ? String(targetUid) : undefined,
+        resetPlatformConfigs: Boolean(resetPlatformConfigs),
+      });
+      if ('error' in result) {
+        const status = result.error.includes('not found') ? 404 : 403;
+        res.status(status).json({ error: result.error });
+        return;
+      }
+      const snapshot = await getAdminBackOfficeSnapshot(userId);
+      if ('error' in snapshot) {
+        res.status(403).json({ error: snapshot.error });
+        return;
+      }
+      res.json({
+        mode: result.mode,
+        summary: result.summary,
+        affectedAccounts: result.affectedAccounts,
+        snapshot,
+      });
+    } catch (error) {
+      console.error('Admin data reset route error:', error);
+      res.status(500).json({ error: 'Unable to execute admin data reset.' });
+    }
+  });
+
   // --- Super Admin BSC (BEP20) Treasury, T-1 Day Liquidity & Automated Payout Routes ---
   app.get('/api/admin/bsc/status', async (req, res) => {
     try {
@@ -1543,7 +1828,7 @@ async function startServer() {
     }
   });
 
-  // --- Leena Chatbot & Persistent Admin Support Cases ---
+  // --- Lucia Chatbot & Persistent Admin Support Cases ---
   app.get('/api/chat/cases', async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
@@ -1556,13 +1841,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/chat/leena', async (req, res) => {
+  const handleMemberLuciaChat = async (req: express.Request, res: express.Response) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
       const question = String(req.body?.question ?? '').trim();
       if (!question) {
-        res.status(400).json({ error: 'Please enter a message for Leena.' });
+        res.status(400).json({ error: 'Please enter a message for Lucia.' });
         return;
       }
       const snapshot = await getLeenaUserAccountSnapshot(userId);
@@ -1580,7 +1865,7 @@ async function startServer() {
           timestamp: typeof m?.timestamp === 'string' ? m.timestamp : new Date().toISOString(),
         }));
 
-      const leena = await askLeenaAssistant({
+      const lucia = await askLeenaAssistant({
         question,
         history,
         accountSnapshot: snapshot,
@@ -1588,9 +1873,9 @@ async function startServer() {
 
       const nowIso = new Date().toISOString();
       let createdCase = null;
-      let finalReply = leena.reply;
+      let finalReply = lucia.reply;
 
-      if (leena.needsEscalation || !leena.canAnswer) {
+      if (lucia.needsEscalation || !lucia.canAnswer) {
         const transcript: SupportChatMessage[] = [
           ...history,
           { role: 'user', text: question, timestamp: nowIso },
@@ -1611,21 +1896,21 @@ async function startServer() {
           userUid: snapshot.uid,
           userName: snapshot.fullName,
           userEmail: snapshot.email,
-          category: leena.caseCategory,
-          subject: leena.caseSubject,
+          category: lucia.caseCategory,
+          subject: lucia.caseSubject,
           question,
           transcript: [
             ...transcript,
             {
               role: 'assistant',
-              text: `${leena.reply} Case Reference: Pending Assignment`,
+              text: `${lucia.reply} Case Reference: Pending Assignment`,
               timestamp: nowIso,
             },
           ],
           accountSnapshot: accountSnap,
         });
 
-        finalReply = `${leena.reply}\n\nCase Number Assigned: ${createdCase.caseNumber}. Our Super Admin Back Office (${SUPER_ADMIN_UID}) can now view your account status and resolve this inquiry.`;
+        finalReply = `${lucia.reply}\n\nCase Number Assigned: ${createdCase.caseNumber}. Our Super Admin Back Office (${SUPER_ADMIN_UID}) can now view your account status and resolve this inquiry.`;
         createdCase.transcript[createdCase.transcript.length - 1].text = finalReply;
         createdCase.transcript[createdCase.transcript.length - 1].caseNumber = createdCase.caseNumber;
         invalidateAdminSnapshotCache('support_case');
@@ -1638,13 +1923,16 @@ async function startServer() {
         caseRecord: createdCase,
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Unable to reach Leena right now.';
-      console.error('Leena chat route error:', error);
+      const msg = error instanceof Error ? error.message : 'Unable to reach Lucia right now.';
+      console.error('Lucia chat route error:', error);
       res.status(502).json({ error: msg });
     }
-  });
+  };
 
-  app.post('/api/chat/escalate', async (req, res) => {
+  app.post('/api/chat/lucia', aiChatRateLimiter, handleMemberLuciaChat);
+  app.post('/api/chat/leena', aiChatRateLimiter, handleMemberLuciaChat);
+
+  app.post('/api/chat/escalate', aiChatRateLimiter, async (req, res) => {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
@@ -1703,13 +1991,13 @@ async function startServer() {
     }
   });
 
-  app.post('/api/chat/public-leena', async (req, res) => {
+  const handlePublicLuciaChat = async (req: express.Request, res: express.Response) => {
     try {
       const question = String(req.body?.question ?? '').trim();
       const lookupUid = String(req.body?.lookupUid ?? '').trim();
       const contactEmail = String(req.body?.contactEmail ?? '').trim();
       if (!question) {
-        res.status(400).json({ error: 'Please enter a message for Leena.' });
+        res.status(400).json({ error: 'Please enter a message for Lucia.' });
         return;
       }
 
@@ -1723,7 +2011,7 @@ async function startServer() {
           timestamp: typeof m?.timestamp === 'string' ? m.timestamp : new Date().toISOString(),
         }));
 
-      const leena = await askPublicLeenaAssistant({
+      const lucia = await askPublicLeenaAssistant({
         question,
         history,
         uidLookup,
@@ -1731,9 +2019,9 @@ async function startServer() {
 
       const nowIso = new Date().toISOString();
       let createdCase = null;
-      let finalReply = leena.reply;
+      let finalReply = lucia.reply;
 
-      if (leena.needsEscalation || !leena.canAnswer) {
+      if (lucia.needsEscalation || !lucia.canAnswer) {
         const accountSnap =
           uidLookup?.found && uidLookup.userId
             ? await getLeenaUserAccountSnapshot(uidLookup.userId)
@@ -1777,18 +2065,18 @@ async function startServer() {
           userUid: fallbackSnapshot.uid,
           userName: fallbackSnapshot.fullName,
           userEmail: fallbackSnapshot.email,
-          category: leena.caseCategory,
-          subject: leena.caseSubject,
+          category: lucia.caseCategory,
+          subject: lucia.caseSubject,
           question,
           transcript: [
             ...history,
             { role: 'user', text: question, timestamp: nowIso },
-            { role: 'assistant', text: leena.reply, timestamp: nowIso },
+            { role: 'assistant', text: lucia.reply, timestamp: nowIso },
           ],
           accountSnapshot: fallbackSnapshot,
         });
 
-        finalReply = `${leena.reply}\n\nCase Number Assigned: ${createdCase.caseNumber}. Our Super Admin Back Office (${SUPER_ADMIN_UID}) can now inspect this case and resolve your inquiry.`;
+        finalReply = `${lucia.reply}\n\nCase Number Assigned: ${createdCase.caseNumber}. Our Super Admin Back Office (${SUPER_ADMIN_UID}) can now inspect this case and resolve your inquiry.`;
         createdCase.transcript[createdCase.transcript.length - 1].text = finalReply;
         createdCase.transcript[createdCase.transcript.length - 1].caseNumber = createdCase.caseNumber;
         invalidateAdminSnapshotCache('support_case');
@@ -1802,13 +2090,16 @@ async function startServer() {
         uidStatus: uidLookup,
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'Unable to reach Leena right now.';
-      console.error('Public Leena chat route error:', error);
+      const msg = error instanceof Error ? error.message : 'Unable to reach Lucia right now.';
+      console.error('Public Lucia chat route error:', error);
       res.status(502).json({ error: msg });
     }
-  });
+  };
 
-  app.post('/api/chat/public-escalate', async (req, res) => {
+  app.post('/api/chat/public-lucia', aiChatRateLimiter, handlePublicLuciaChat);
+  app.post('/api/chat/public-leena', aiChatRateLimiter, handlePublicLuciaChat);
+
+  app.post('/api/chat/public-escalate', aiChatRateLimiter, async (req, res) => {
     try {
       const question = String(req.body?.question ?? '').trim();
       const lookupUid = String(req.body?.lookupUid ?? '').trim();
@@ -1963,23 +2254,40 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     const distAssetsDir = path.join(distDir, 'assets');
-    const staticGzipCache = new Map<string, { buf: Buffer; mime: string }>();
+    const staticCompressedCache = new Map<string, { buf: Buffer; mime: string; encoding: 'br' | 'gzip' }>();
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const indexHtmlCache: { raw?: Buffer; br?: Buffer; gzip?: Buffer } = {};
+    if (fs.existsSync(indexHtmlPath)) {
+      const rawIndex = fs.readFileSync(indexHtmlPath);
+      indexHtmlCache.raw = rawIndex;
+      indexHtmlCache.br = zlib.brotliCompressSync(rawIndex, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+      });
+      indexHtmlCache.gzip = zlib.gzipSync(rawIndex, { level: 6 });
+    }
+
     app.use('/assets', (req, res, next) => {
       const acceptEncoding = String(req.headers['accept-encoding'] || '');
-      if (acceptEncoding.includes('gzip') && /\.(js|css|svg|json)$/i.test(req.path)) {
+      const encoding: 'br' | 'gzip' | null = /\bbr\b/i.test(acceptEncoding)
+        ? 'br'
+        : /\bgzip\b/i.test(acceptEncoding)
+        ? 'gzip'
+        : null;
+      if (encoding && /\.(js|css|svg|json)$/i.test(req.path)) {
         const baseName = path.basename(req.path);
-        const cached = staticGzipCache.get(baseName);
+        const cacheKey = `${encoding}:${baseName}`;
+        const cached = staticCompressedCache.get(cacheKey);
         if (cached) {
           res.setHeader('Content-Type', cached.mime);
-          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Encoding', cached.encoding);
           res.setHeader('Vary', 'Accept-Encoding');
           res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           res.setHeader('Content-Length', String(cached.buf.length));
           res.end(cached.buf);
           return;
         }
-        const filePath = path.join(distAssetsDir, baseName);
-        if (fs.existsSync(filePath)) {
+        const filePath = path.resolve(distAssetsDir, baseName);
+        if (filePath.startsWith(distAssetsDir + path.sep) && fs.existsSync(filePath)) {
           const ext = path.extname(filePath).toLowerCase();
           const mime =
             ext === '.js'
@@ -1989,10 +2297,16 @@ async function startServer() {
               : ext === '.svg'
               ? 'image/svg+xml'
               : 'application/json; charset=utf-8';
-          const compressed = zlib.gzipSync(fs.readFileSync(filePath), { level: 6 });
-          staticGzipCache.set(baseName, { buf: compressed, mime });
+          const rawBuf = fs.readFileSync(filePath);
+          const compressed =
+            encoding === 'br'
+              ? zlib.brotliCompressSync(rawBuf, {
+                  params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+                })
+              : zlib.gzipSync(rawBuf, { level: 6 });
+          staticCompressedCache.set(cacheKey, { buf: compressed, mime, encoding });
           res.setHeader('Content-Type', mime);
-          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Encoding', encoding);
           res.setHeader('Vary', 'Accept-Encoding');
           res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
           res.setHeader('Content-Length', String(compressed.length));
@@ -2007,16 +2321,56 @@ async function startServer() {
       express.static(distAssetsDir, { maxAge: '1y', immutable: true })
     );
     app.use(express.static(distDir, { maxAge: '1h' }));
-    app.get('*', (_req, res) => {
-      const indexHtml = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexHtml)) {
+    app.get('*', (req, res) => {
+      if (indexHtmlCache.raw) {
+        const acceptEncoding = String(req.headers['accept-encoding'] || '');
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache');
-        res.sendFile(indexHtml);
+        res.setHeader('Vary', 'Accept-Encoding');
+        if (/\bbr\b/i.test(acceptEncoding) && indexHtmlCache.br) {
+          res.setHeader('Content-Encoding', 'br');
+          res.setHeader('Content-Length', String(indexHtmlCache.br.length));
+          res.end(indexHtmlCache.br);
+          return;
+        }
+        if (/\bgzip\b/i.test(acceptEncoding) && indexHtmlCache.gzip) {
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Content-Length', String(indexHtmlCache.gzip.length));
+          res.end(indexHtmlCache.gzip);
+          return;
+        }
+        res.setHeader('Content-Length', String(indexHtmlCache.raw.length));
+        res.end(indexHtmlCache.raw);
       } else {
         res.status(404).send('Build output not found.');
       }
     });
   }
+
+  // Safe error middleware so malformed payloads or unexpected exceptions never leak stack traces
+  app.use(
+    (
+      err: { status?: number; type?: string },
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      if (err?.type === 'entity.too.large') {
+        res.status(413).json({ error: 'Request payload exceeds size limit.' });
+        return;
+      }
+      if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+        res.status(400).json({ error: 'Invalid JSON request payload.' });
+        return;
+      }
+      console.error('Unhandled Express error:', err);
+      res.status(500).json({ error: 'Internal server error.' });
+    }
+  );
 
   const httpServer = http.createServer(app);
   attachRealtimeHub(httpServer);

@@ -47,7 +47,7 @@ async function generateLeenaStructuredJson(params: {
         canAnswer: {
           type: Type.BOOLEAN,
           description:
-            'True if Leena answered using rules and live account data; false if Admin escalation is needed.',
+            'True if Lucia answered using rules and live account data; false if Admin escalation is needed.',
         },
         reply: {
           type: Type.STRING,
@@ -95,7 +95,7 @@ async function generateLeenaStructuredJson(params: {
 }
 
 const LEENA_SYSTEM_INSTRUCTION = `
-You are Leena, the official Trade Engine Account & Business Plan Specialist AI assistant.
+You are Lucia, the official Trade Engine Account & Business Plan Specialist AI assistant.
 Be accurate, concise, polite, and grounded strictly in the user's real Trade Engine account snapshot and the verified platform rules below.
 
 VERIFIED TRADE ENGINE PLATFORM RULES:
@@ -114,9 +114,9 @@ VERIFIED TRADE ENGINE PLATFORM RULES:
    - If an investment expires and the user withdraws funds, that withdrawn amount is subtracted from self-investment and upline leg volumes (e.g., 5,000 - 1,000 withdrawn = 4,000).
    - Single-Claim Lock: Each rank can only be achieved and claimed ONCE (if volume drops below 5,000 and returns to 5,000, Silver cannot be claimed again).
    - Fresh Sequential Progression: After claiming Silver (5,000/5,000), Gold Rank requires a FRESH 10,000/10,000 business volume above the consumed 5,000 (so 15,000/15,000 cumulative if no withdrawals); Diamond requires a FRESH 25,000/25,000 beyond Gold; Platinum requires fresh 50,000/50,000; Ruby requires fresh 100,000/100,000.
-5. KYC BP20 Payout Wallet & Google Authenticator Security:
+5. KYC BP20 Payout Wallet & Security:
    - Users add or update their BP20 (BEP20) Wallet Address on the KYC page.
-   - Adding or updating the BP20 payout wallet requires verifying with a 6-digit Google Authenticator (TOTP) code (Email OTP and mobile SMS OTP are not required).
+   - When Google Authenticator (2FA) is enabled by the Platform Admin, adding or updating the BP20 payout wallet requires verifying with a 6-digit Google Authenticator (TOTP) code; when disabled, members can save their BP20 payout wallet directly on the KYC page.
    - Once saved, Wealth Plan (Smart Yield Returns) settlements route payouts automatically to the configured BP20 wallet address.
 
 ESCALATION POLICY:
@@ -142,7 +142,7 @@ export async function askLeenaAssistant(params: {
   }
 
   const recentHistory = params.history.slice(-10).map((msg) => ({
-    role: msg.role === 'assistant' ? 'Leena' : 'User',
+    role: msg.role === 'assistant' ? 'Lucia' : 'User',
     text: msg.text,
   }));
 
@@ -160,7 +160,7 @@ export async function askLeenaAssistant(params: {
 
     const rawText = (response.text ?? '').trim();
     if (!rawText) {
-      throw new Error('Leena returned an empty response.');
+      throw new Error('Lucia returned an empty response.');
     }
     const parsed = JSON.parse(rawText) as Partial<LeenaEvaluationResult>;
     return {
@@ -268,7 +268,7 @@ export async function askPublicLeenaAssistant(params: {
   }
 
   const recentHistory = params.history.slice(-10).map((msg) => ({
-    role: msg.role === 'assistant' ? 'Leena' : 'User',
+    role: msg.role === 'assistant' ? 'Lucia' : 'User',
     text: msg.text,
   }));
 
@@ -289,7 +289,7 @@ export async function askPublicLeenaAssistant(params: {
 
     const rawText = (response.text ?? '').trim();
     if (!rawText) {
-      throw new Error('Leena returned an empty response.');
+      throw new Error('Lucia returned an empty response.');
     }
     const parsed = JSON.parse(rawText) as Partial<LeenaEvaluationResult>;
     return {

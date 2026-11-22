@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
+  ArrowLeft,
   ArrowUpFromLine,
   Building2,
   Check,
@@ -12,10 +13,10 @@ import {
   History,
   Loader2,
   Lock,
-  QrCode,
   Search,
   ShieldCheck,
   Wallet,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -37,6 +38,7 @@ import type {
   WalletTransaction,
   WithdrawGateway,
 } from '../types/trading';
+import { useBackNavigation } from '../context/NavigationContext';
 import { apiFetch } from '../utils/api';
 import { formatDateTime, formatPrice, formatQty, formatUsd } from '../utils/format';
 import { QrCodeCanvas } from './QrCodeCanvas';
@@ -115,6 +117,15 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
   const [historyAssetFilter, setHistoryAssetFilter] = useState<string>('ALL');
   const [historySearch, setHistorySearch] = useState<string>('');
 
+  const navCtx = useBackNavigation();
+  const handleBack = () => {
+    if (navCtx?.canGoBack) {
+      navCtx.goBack();
+    } else {
+      onNavigate?.('dashboard');
+    }
+  };
+
   useEffect(() => {
     setActionMode(initialActionMode);
   }, [initialActionMode]);
@@ -159,6 +170,15 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [onChainSuccessModal, setOnChainSuccessModal] = useState<{
+    txHash: string;
+    creditedUsdt: number;
+    capturedOriginWallet: string;
+    confirmations: number;
+    explorerUrl: string;
+    companyAddress: string;
+    verifiedAt: string;
+  } | null>(null);
 
   const sortedTransactions = useMemo(() => {
     return [...transactions].sort(
@@ -265,8 +285,31 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
     ) {
       return [];
     }
-    return depositAddresses.filter((d) => d.asset === depositGateway);
-  }, [depositAddresses, depositGateway]);
+    const baseOptions = depositAddresses.filter((d) => d.asset === depositGateway);
+    if (
+      depositGateway === 'USDT' &&
+      isRealBep20Enabled &&
+      bscDepositConfig?.companyDepositAddress
+    ) {
+      const liveBepRecord: DepositAddressRecord = {
+        asset: 'USDT',
+        network: 'BEP20',
+        networkLabel:
+          bscDepositConfig.network === 'BSC_TESTNET'
+            ? 'BNB Smart Chain Testnet (BEP20 · Live)'
+            : 'BNB Smart Chain (BEP20 · Real Treasury)',
+        address: bscDepositConfig.companyDepositAddress,
+        minDeposit: 5,
+        confirmations: bscDepositConfig.minConfirmations || 3,
+        estArrival: '~15–45 secs',
+      };
+      const hasBep = baseOptions.some((d) => d.network === 'BEP20');
+      return hasBep
+        ? baseOptions.map((d) => (d.network === 'BEP20' ? { ...d, ...liveBepRecord } : d))
+        : [liveBepRecord, ...baseOptions];
+    }
+    return baseOptions;
+  }, [depositAddresses, depositGateway, isRealBep20Enabled, bscDepositConfig]);
 
   const activeDepositRecord = useMemo(() => {
     return (
@@ -331,6 +374,15 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
       }
       setBep20TxHashInput('');
       setDepositAmountInput('');
+      setOnChainSuccessModal({
+        txHash: clean,
+        creditedUsdt: res.creditedUsdt,
+        capturedOriginWallet: res.capturedOriginWallet,
+        confirmations: res.confirmations,
+        explorerUrl: res.explorerUrl,
+        companyAddress: bscDepositConfig?.companyDepositAddress || '',
+        verifiedAt: new Date().toISOString(),
+      });
       setFeedback({
         type: 'ok',
         text: `On-Chain Verified! Credited ${res.creditedUsdt.toFixed(2)} USDT (${res.confirmations} BSC confirmations). Your Origin Deposit Wallet ${res.capturedOriginWallet} is now saved as your Return Destination Wallet for Capital + Profit payouts.`,
@@ -583,43 +635,51 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
   };
 
   return (
-    <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-6 space-y-6">
-      {/* Header with Quick Deposit, Withdraw & History Buttons */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold text-[#EAECEF]">Spot & Funding Assets</h1>
+    <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-3 pb-6 sm:pt-4 sm:pb-6 space-y-3 sm:space-y-5">
+      {/* Header with Back Button & Quick Deposit, Withdraw & History Buttons */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
+        <div className="flex items-center">
+          <button
+            type="button"
+            onClick={handleBack}
+            aria-label="Go back to previous page"
+            className="h-8 px-2.5 sm:px-3 rounded-lg bg-[#181A20] border border-[#2B3139] hover:border-[#F0B90B] hover:text-[#F0B90B] text-[#EAECEF] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+            <span>Back</span>
+          </button>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto">
           <button
             type="button"
             onClick={() => focusMode('DEPOSIT')}
-            className={`h-10 px-4 rounded-xl bg-[#0ECB81] hover:bg-[#0ECB81]/90 text-[#0B0E11] font-bold text-xs inline-flex items-center gap-1.5 transition-all ${
+            className={`h-9 sm:h-10 px-2 sm:px-4 rounded-xl bg-[#0ECB81] hover:bg-[#0ECB81]/90 text-[#0B0E11] font-bold text-[11px] sm:text-xs inline-flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-all ${
               actionMode === 'DEPOSIT' ? 'ring-2 ring-[#0ECB81]/50 shadow-lg shadow-[#0ECB81]/15' : 'opacity-90'
             }`}
           >
-            <ArrowDownToLine className="w-4 h-4" />
-            Deposit
+            <ArrowDownToLine className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span>Deposit</span>
           </button>
           <button
             type="button"
             onClick={() => focusMode('WITHDRAW')}
-            className={`h-10 px-4 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-xs inline-flex items-center gap-1.5 transition-all ${
+            className={`h-9 sm:h-10 px-2 sm:px-4 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-[11px] sm:text-xs inline-flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-all ${
               actionMode === 'WITHDRAW' ? 'ring-2 ring-[#F0B90B]/50 shadow-lg shadow-[#F0B90B]/15' : 'opacity-90'
             }`}
           >
-            <ArrowUpFromLine className="w-4 h-4" />
-            Withdraw
+            <ArrowUpFromLine className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span>Withdraw</span>
           </button>
           <button
             type="button"
             onClick={() => focusMode('HISTORY')}
-            className={`h-10 px-4 rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] text-white font-bold text-xs inline-flex items-center gap-1.5 transition-all ${
+            className={`h-9 sm:h-10 px-2 sm:px-4 rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] text-white font-bold text-[11px] sm:text-xs inline-flex items-center justify-center gap-1 sm:gap-1.5 whitespace-nowrap transition-all ${
               actionMode === 'HISTORY' ? 'ring-2 ring-[#60A5FA]/60 shadow-lg shadow-[#3B82F6]/25' : 'opacity-95'
             }`}
           >
-            <History className="w-4 h-4" />
-            History
-            <span className="px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-mono tabular-nums">
+            <History className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span>History</span>
+            <span className="px-1 sm:px-1.5 py-0.5 rounded bg-white/15 text-[9px] sm:text-[10px] font-mono tabular-nums">
               {sortedTransactions.length}
             </span>
           </button>
@@ -627,26 +687,30 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
       </div>
 
       {/* Portfolio Valuation + Multi-Gateway Deposit/Withdraw Console / Full History Mode */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Portfolio Card (hidden in full-width History mode? Keep visible alongside or show compact - in DEPOSIT/WITHDRAW show 5/7 split; in HISTORY show full-width 12 cols right above Spot Balances so complete history fits cleanly) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 lg:gap-5 items-start">
+        {/* Portfolio Card (in DEPOSIT/WITHDRAW show compact 3/9 split; in HISTORY show full-width 12 cols) */}
         {actionMode !== 'HISTORY' && (
-          <div className="lg:col-span-5 bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 sm:p-6 space-y-6">
-            <div>
-              <div className="flex items-center gap-2 text-xs text-[#848E9C]">
-                <Wallet className="w-4 h-4 text-[#F0B90B]" />
+          <div className="lg:col-span-3 bg-[#181A20] border border-[#2B3139] rounded-lg sm:rounded-xl p-2.5 sm:p-4 space-y-2 sm:space-y-3">
+            <div className="flex items-center justify-between gap-2 sm:block">
+              <div className="flex items-center gap-1 text-[10px] sm:text-[11px] text-[#848E9C]">
+                <Wallet className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-[#F0B90B] shrink-0" />
                 <span>Estimated Total Balance</span>
               </div>
-              <div className="text-3xl sm:text-4xl font-extrabold font-mono tabular-nums text-[#EAECEF] mt-2">
-                {formatUsd(totalUsd)}
+              <div className="text-right sm:text-left">
+                <div className="text-base sm:text-2xl font-extrabold font-mono tabular-nums text-[#EAECEF] sm:mt-1 leading-tight">
+                  {formatUsd(totalUsd)}
+                </div>
+                <div className="text-[10px] sm:text-[11px] font-mono text-[#848E9C] sm:mt-0.5 leading-tight">
+                  ≈ {totalBtc.toFixed(6)} BTC
+                </div>
               </div>
-              <div className="text-xs font-mono text-[#848E9C] mt-1">≈ {totalBtc.toFixed(6)} BTC</div>
             </div>
 
-            <div className="grid grid-cols-2 gap-4 pt-5 border-t border-[#2B3139]">
+            <div className="grid grid-cols-2 gap-2 sm:gap-3 pt-2 sm:pt-3 border-t border-[#2B3139]">
               <div>
-                <div className="text-xs text-[#848E9C]">Spot Unrealized PnL</div>
+                <div className="text-[10px] sm:text-[11px] leading-tight text-[#848E9C]">Spot Unrealized PnL</div>
                 <div
-                  className={`text-lg font-bold font-mono tabular-nums mt-0.5 ${
+                  className={`text-xs sm:text-sm font-bold font-mono tabular-nums mt-0.5 ${
                     totalUnrealized >= 0 ? 'text-[#0ECB81]' : 'text-[#F6465D]'
                   }`}
                 >
@@ -654,8 +718,8 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                 </div>
               </div>
               <div>
-                <div className="text-xs text-[#848E9C]">Available USDT Liquidity</div>
-                <div className="text-lg font-bold font-mono tabular-nums text-[#0ECB81] mt-0.5">
+                <div className="text-[10px] sm:text-[11px] leading-tight text-[#848E9C]">Available USDT Liquidity</div>
+                <div className="text-xs sm:text-sm font-bold font-mono tabular-nums text-[#0ECB81] mt-0.5">
                   {(wallets.find((w) => w.asset === 'USDT')?.free ?? 0).toLocaleString('en-US', {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
@@ -671,7 +735,7 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
         <div
           ref={panelRef}
           className={`${
-            actionMode === 'HISTORY' ? 'lg:col-span-12' : 'lg:col-span-7'
+            actionMode === 'HISTORY' ? 'lg:col-span-12' : 'lg:col-span-9'
           } bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 sm:p-6 space-y-5`}
         >
           {/* Mode Tabs */}
@@ -1060,33 +1124,6 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
                     </div>
 
                     <div className="flex-1 w-full space-y-3 min-w-0">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0ECB81]">
-                          <QrCode className="w-4 h-4" />
-                          <span>
-                            {activeDepositRecord.asset === 'USDT' &&
-                            activeDepositRecord.network === 'BEP20' &&
-                            isRealBep20Enabled
-                              ? 'Real Company BEP20 Treasury Address (On-Chain Verified)'
-                              : `Scan ${activeDepositRecord.asset} (${activeDepositRecord.network}) QR Code to Deposit`}
-                          </span>
-                        </div>
-                        {activeDepositRecord.asset === 'USDT' &&
-                          activeDepositRecord.network === 'BEP20' &&
-                          isRealBep20Enabled &&
-                          bscDepositConfig && (
-                            <a
-                              href={`${bscDepositConfig.explorerBaseUrl}/address/${activeDepositRecord.address}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="text-[11px] font-semibold text-[#F0B90B] hover:underline inline-flex items-center gap-1"
-                            >
-                              <span>BscScan</span>
-                              <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
-                      </div>
-
                       <div>
                         <div className="text-[11px] text-[#848E9C] mb-1">
                           {activeDepositRecord.asset === 'USDT' &&
@@ -1764,6 +1801,118 @@ export const AssetsView: React.FC<AssetsViewProps> = ({
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* ON-CHAIN VERIFICATION SUCCESSFULLY POP-UP DETAILS */}
+      {onChainSuccessModal && (
+        <div
+          className="fixed inset-0 z-[85] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setOnChainSuccessModal(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="On-Chain Verification Successfully"
+        >
+          <div
+            className="w-full max-w-lg bg-[#181A20] border border-[#0ECB81]/50 rounded-2xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-[#0B0E11] border-b border-[#2B3139] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#0ECB81]/15 border border-[#0ECB81]/40 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-5 h-5 text-[#0ECB81]" />
+                </div>
+                <div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-[#0ECB81]">
+                    On-Chain Verification Successfully
+                  </h3>
+                  <p className="text-[11px] text-[#848E9C]">
+                    BNB Smart Chain (BEP20) transaction confirmed &amp; credited
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOnChainSuccessModal(null)}
+                className="w-8 h-8 rounded-lg bg-[#181A20] border border-[#2B3139] text-[#848E9C] hover:text-[#EAECEF] flex items-center justify-center cursor-pointer"
+                aria-label="Close popup"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="rounded-xl border border-[#2B3139] bg-[#0B0E11] overflow-hidden">
+                <table className="w-full text-xs">
+                  <tbody className="divide-y divide-[#2B3139]">
+                    <tr className="bg-[#0ECB81]/10">
+                      <td className="px-3.5 py-2.5 text-[#EAECEF] font-bold">Amount Credited</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-extrabold text-[#0ECB81] text-sm">
+                        +{onChainSuccessModal.creditedUsdt.toFixed(2)} USDT (BEP20)
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">BSC Confirmations</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-[#EAECEF]">
+                        {onChainSuccessModal.confirmations} Blocks Verified
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Transaction Hash</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-[11px] text-[#F0B90B]">
+                        <div className="truncate max-w-[230px] ml-auto">{onChainSuccessModal.txHash}</div>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Captured Origin / Return Wallet</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-[11px] text-[#0ECB81]">
+                        <div className="truncate max-w-[230px] ml-auto">
+                          {onChainSuccessModal.capturedOriginWallet}
+                        </div>
+                      </td>
+                    </tr>
+                    {onChainSuccessModal.companyAddress && (
+                      <tr>
+                        <td className="px-3.5 py-2.5 text-[#848E9C]">Treasury Deposit Address</td>
+                        <td className="px-3.5 py-2.5 text-right font-mono text-[11px] text-[#EAECEF]">
+                          <div className="truncate max-w-[230px] ml-auto">
+                            {onChainSuccessModal.companyAddress}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Verified Timestamp</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-[11px] text-[#EAECEF]">
+                        {formatDateTime(onChainSuccessModal.verifiedAt)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                {onChainSuccessModal.explorerUrl && (
+                  <a
+                    href={onChainSuccessModal.explorerUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex-1 h-10 rounded-xl bg-[#0B0E11] border border-[#2B3139] hover:border-[#F0B90B] text-xs font-bold text-[#F0B90B] inline-flex items-center justify-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>View on BscScan</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOnChainSuccessModal(null)}
+                  className="flex-1 h-10 rounded-xl bg-[#0ECB81] hover:bg-[#34D399] text-[#0B0E11] text-xs font-extrabold cursor-pointer"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -1,4 +1,4 @@
-import type { Server as HttpServer } from 'node:http';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { MarketPair } from '../src/types/trading.ts';
 import { getAllTickers } from './marketService.ts';
@@ -11,9 +11,36 @@ interface ConnectedClient {
   alive: boolean;
 }
 
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024;
+const MAX_WS_GLOBAL_CONNECTIONS = 2000;
+const MAX_WS_CONNECTIONS_PER_IP = 25;
+const WS_AUTH_TIMEOUT_MS = 15_000;
+
 const clients = new Set<ConnectedClient>();
+const ipSocketCounts = new Map<string, number>();
 let wss: WebSocketServer | null = null;
 let heartbeatTimer: NodeJS.Timeout | null = null;
+
+function resolveClientIp(req: IncomingMessage): string {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.socket.remoteAddress || 'unknown';
+}
+
+function isOriginAllowedForWs(req: IncomingMessage): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!hostHeader) return true;
+  try {
+    const parsed = new URL(origin);
+    return parsed.host.toLowerCase() === hostHeader;
+  } catch {
+    return false;
+  }
+}
 
 function safeSend(ws: WebSocket, payload: string): void {
   if (ws.readyState === WebSocket.OPEN) {
@@ -32,9 +59,28 @@ export function attachRealtimeHub(httpServer: HttpServer): void {
     server: httpServer,
     path: '/ws/realtime',
     perMessageDeflate: false,
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
   });
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
+    if (!isOriginAllowedForWs(req)) {
+      ws.close(4003, 'Origin not allowed');
+      return;
+    }
+
+    if (clients.size >= MAX_WS_GLOBAL_CONNECTIONS) {
+      ws.close(1013, 'Server busy');
+      return;
+    }
+
+    const clientIp = resolveClientIp(req);
+    const currentIpCount = ipSocketCounts.get(clientIp) || 0;
+    if (currentIpCount >= MAX_WS_CONNECTIONS_PER_IP) {
+      ws.close(4029, 'Too many WebSocket connections');
+      return;
+    }
+    ipSocketCounts.set(clientIp, currentIpCount + 1);
+
     const client: ConnectedClient = {
       ws,
       userId: null,
@@ -42,6 +88,26 @@ export function attachRealtimeHub(httpServer: HttpServer): void {
       alive: true,
     };
     clients.add(client);
+
+    let cleaned = false;
+    const authTimeout = setTimeout(() => {
+      if (!client.userId && ws.readyState === WebSocket.OPEN) {
+        ws.close(4001, 'Authentication timeout');
+      }
+    }, WS_AUTH_TIMEOUT_MS);
+
+    const cleanupClient = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(authTimeout);
+      clients.delete(client);
+      const count = ipSocketCounts.get(clientIp) || 0;
+      if (count <= 1) {
+        ipSocketCounts.delete(clientIp);
+      } else {
+        ipSocketCounts.set(clientIp, count - 1);
+      }
+    };
 
     ws.on('pong', () => {
       client.alive = true;
@@ -61,6 +127,7 @@ export function attachRealtimeHub(httpServer: HttpServer): void {
             safeSend(ws, JSON.stringify({ type: 'auth:error', error: 'Unauthorized' }));
             return;
           }
+          clearTimeout(authTimeout);
           client.userId = userId;
           client.isSuperAdmin = await isSuperAdmin(userId);
           safeSend(
@@ -84,13 +151,8 @@ export function attachRealtimeHub(httpServer: HttpServer): void {
       }
     });
 
-    ws.on('close', () => {
-      clients.delete(client);
-    });
-
-    ws.on('error', () => {
-      clients.delete(client);
-    });
+    ws.on('close', cleanupClient);
+    ws.on('error', cleanupClient);
   });
 
   heartbeatTimer = setInterval(() => {

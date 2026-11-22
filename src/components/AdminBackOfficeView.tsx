@@ -22,6 +22,7 @@ import {
   Lock,
   MessageSquare,
   Network,
+  RefreshCw,
   Repeat,
   Search,
   Settings2,
@@ -29,6 +30,7 @@ import {
   Sliders,
   Terminal,
   Ticket,
+  Trash2,
   Users,
   Wallet,
   X,
@@ -173,6 +175,191 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
   const [caseDrafts, setCaseDrafts] = useState<
     Record<string, { status: SupportCaseStatus; note: string }>
   >({});
+  const [adminPwMethod, setAdminPwMethod] = useState<'CURRENT_PASSWORD' | 'RESET_KEY'>('CURRENT_PASSWORD');
+  const [adminCurrentPw, setAdminCurrentPw] = useState('');
+  const [adminResetVarKey, setAdminResetVarKey] = useState('');
+  const [adminNextPw, setAdminNextPw] = useState('');
+  const [adminConfirmPw, setAdminConfirmPw] = useState('');
+  const [adminPwStatus, setAdminPwStatus] = useState<{
+    envPasswordOverrideActive: boolean;
+    resetKeyConfigured: boolean;
+  } | null>(null);
+  const [dataResetStatus, setDataResetStatus] = useState<{
+    resetKeyConfigured: boolean;
+    variableName: string;
+  } | null>(null);
+  const [adminDataResetMode, setAdminDataResetMode] = useState<
+    'RESET_MEMBER_DATA' | 'DELETE_MEMBER_ACCOUNT' | 'COMPLETE_PLATFORM_RESET'
+  >('RESET_MEMBER_DATA');
+  const [adminDataResetUid, setAdminDataResetUid] = useState('');
+  const [adminDataResetKey, setAdminDataResetKey] = useState('');
+  const [adminDataResetConfirm, setAdminDataResetConfirm] = useState('');
+  const [adminResetPlatformConfigs, setAdminResetPlatformConfigs] = useState(false);
+
+  useEffect(() => {
+    if (tab !== 'settings') return;
+    let active = true;
+    apiFetch<{ envPasswordOverrideActive: boolean; resetKeyConfigured: boolean }>(
+      '/api/auth/admin-reset/status'
+    )
+      .then((res) => {
+        if (active) setAdminPwStatus(res);
+      })
+      .catch(() => undefined);
+    apiFetch<{ resetKeyConfigured: boolean; variableName: string }>('/api/data-reset/status')
+      .then((res) => {
+        if (active) setDataResetStatus(res);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [tab]);
+
+  const handleAdminSelfPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (adminNextPw.length < 8) {
+      setFeedback({ type: 'err', text: 'New Super Admin password must be at least 8 characters.' });
+      return;
+    }
+    if (adminNextPw !== adminConfirmPw) {
+      setFeedback({ type: 'err', text: 'New Password and Confirm Password do not match.' });
+      return;
+    }
+    setBusyKey('admin-pw-reset');
+    try {
+      const res = await apiFetch<{ ok: true; tradeEngineUid: string }>(
+        '/api/admin/password/reset',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            method: adminPwMethod,
+            currentPassword: adminPwMethod === 'CURRENT_PASSWORD' ? adminCurrentPw : undefined,
+            resetKey: adminPwMethod === 'RESET_KEY' ? adminResetVarKey.trim() : undefined,
+            newPassword: adminNextPw,
+            confirmPassword: adminConfirmPw,
+          }),
+        }
+      );
+      setFeedback({
+        type: 'ok',
+        text: `Super Admin (${res.tradeEngineUid}) password updated. Active sessions were rotated cleanly.`,
+      });
+      setAdminCurrentPw('');
+      setAdminResetVarKey('');
+      setAdminNextPw('');
+      setAdminConfirmPw('');
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to update Super Admin password.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleToggleGoogleAuthenticator = async (nextEnabled: boolean) => {
+    setBusyKey('toggle-google-auth');
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        googleAuthenticatorEnabled: boolean;
+        snapshot: AdminBackOfficeSnapshot;
+      }>('/api/admin/security/authenticator-toggle', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: nextEnabled,
+          rootUid: snapshot?.selectedRootUid,
+        }),
+      });
+      if (onSnapshotUpdated && res.snapshot) {
+        onSnapshotUpdated(res.snapshot);
+      } else {
+        await onRefresh(snapshot?.selectedRootUid);
+      }
+      setFeedback({
+        type: 'ok',
+        text: res.googleAuthenticatorEnabled
+          ? 'Google Authenticator is now ENABLED and visible across all Member Panels.'
+          : 'Google Authenticator is now DISABLED and hidden from all Member Panels.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to update Google Authenticator visibility.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleAdminPlatformDataReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    const expectedConfirm =
+      adminDataResetMode === 'COMPLETE_PLATFORM_RESET'
+        ? 'COMPLETE RESET'
+        : adminDataResetMode === 'DELETE_MEMBER_ACCOUNT'
+        ? 'DELETE ACCOUNT'
+        : 'RESET MEMBER';
+    if (adminDataResetConfirm.trim().toUpperCase() !== expectedConfirm) {
+      setFeedback({
+        type: 'err',
+        text: `Please type "${expectedConfirm}" in the confirmation box to proceed.`,
+      });
+      return;
+    }
+    if (
+      (adminDataResetMode === 'RESET_MEMBER_DATA' ||
+        adminDataResetMode === 'DELETE_MEMBER_ACCOUNT') &&
+      !adminDataResetUid.trim()
+    ) {
+      setFeedback({
+        type: 'err',
+        text: 'Please enter the target Member UID (e.g., 12345678 or TE-12345678).',
+      });
+      return;
+    }
+    setBusyKey('admin-data-reset');
+    try {
+      const res = await apiFetch<{
+        mode: string;
+        summary: string;
+        affectedAccounts: number;
+        snapshot: AdminBackOfficeSnapshot;
+      }>('/api/admin/data-reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          resetKey: adminDataResetKey.trim(),
+          mode: adminDataResetMode,
+          targetUid: adminDataResetUid.trim() || undefined,
+          resetPlatformConfigs: adminResetPlatformConfigs,
+          confirmText: adminDataResetConfirm.trim(),
+        }),
+      });
+      if (onSnapshotUpdated && res.snapshot) {
+        onSnapshotUpdated(res.snapshot);
+      } else {
+        await onRefresh();
+      }
+      setAdminDataResetKey('');
+      setAdminDataResetConfirm('');
+      setAdminDataResetUid('');
+      setFeedback({
+        type: 'ok',
+        text: res.summary,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to perform platform data reset.',
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   useEffect(() => {
     if (tab !== 'yield56') return;
@@ -2171,138 +2358,531 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
       )}
 
       {tab === 'settings' && planDraft && (
-        <form onSubmit={handleSavePlan} className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-6 max-w-3xl space-y-5">
-          <div>
-            <h2 className="text-base font-bold text-[#EAECEF]">
-              Global Trade Engine Business Plan & Deduction Rules
-            </h2>
-            <p className="text-xs text-[#848E9C] mt-0.5">
-              Changes made here apply platform-wide across all user accounts for Smart Yield Returns and Rank Rewards.
-            </p>
-          </div>
-
-          <div className="space-y-3">
-            <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
+        <div className="space-y-6 max-w-3xl">
+          {/* Member Panel Google Authenticator (2FA) Global Toggle */}
+          <div className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
+                <h2 className="text-base font-bold text-[#EAECEF] flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-[#F0B90B]" />
+                  <span>Member Panel Security — Google Authenticator (2FA)</span>
+                </h2>
+                <p className="text-xs text-[#848E9C] mt-1 max-w-2xl">
+                  Control whether the <strong className="text-[#EAECEF]">Link Authenticator</strong> option and 6-digit TOTP verification are visible across all Member Panels (KYC &amp; Support strip). When disabled, members do not see any Google Authenticator button and can save their BP20 payout wallet directly.
+                </p>
+              </div>
+              <span
+                className={`px-3 py-1 rounded-lg border text-[11px] font-mono font-bold shrink-0 ${
+                  snapshot.googleAuthenticatorEnabled
+                    ? 'bg-[#0ECB81]/15 border-[#0ECB81]/40 text-[#0ECB81]'
+                    : 'bg-[#2B3139]/60 border-[#363C45] text-[#848E9C]'
+                }`}
+              >
+                {snapshot.googleAuthenticatorEnabled
+                  ? 'ENABLED · VISIBLE TO MEMBERS'
+                  : 'DISABLED · HIDDEN FROM MEMBERS'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 p-4 rounded-xl bg-[#0B0E11] border border-[#2B3139]">
+              <div className="space-y-0.5">
                 <div className="text-sm font-semibold text-[#EAECEF]">
-                  Admin Deduction (10% Option)
+                  Show Google Authenticator Button in Member Panel
                 </div>
                 <div className="text-xs text-[#848E9C]">
-                  Deduct {planDraft.adminDeductionPct}% on Smart Yield Returns profits and Rank Rewards.
+                  {snapshot.googleAuthenticatorEnabled
+                    ? 'Active: All Member Panels display Google Authenticator setup and require TOTP to update BP20 wallets.'
+                    : 'Disabled by default: Hidden from all Member Panels.'}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                checked={planDraft.adminDeductionEnabled}
-                onChange={(e) =>
-                  setPlanDraft({ ...planDraft, adminDeductionEnabled: e.target.checked })
-                }
-                className="w-5 h-5 accent-[#F0B90B]"
-              />
-            </label>
-
-            <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
-              <div>
-                <div className="text-sm font-semibold text-[#EAECEF]">
-                  Equal or Higher Leg Matching
-                </div>
-                <div className="text-xs text-[#848E9C]">
-                  Allow Rank Reward qualification when Strong Leg and Weaker Leg match equal to or higher than target.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={planDraft.equalOrHigherMatching}
-                onChange={(e) =>
-                  setPlanDraft({ ...planDraft, equalOrHigherMatching: e.target.checked })
-                }
-                className="w-5 h-5 accent-[#F0B90B]"
-              />
-            </label>
-
-            <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
-              <div>
-                <div className="text-sm font-semibold text-[#F0B90B]">
-                  Silver Rank Admin Option ($5K Strong / $5K Weaker)
-                </div>
-                <div className="text-xs text-[#848E9C]">
-                  Enable Silver Rank $100 Instant + $25 × 10 Weeks payout tier.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={planDraft.silverRankAdminOptionEnabled}
-                onChange={(e) =>
-                  setPlanDraft({ ...planDraft, silverRankAdminOptionEnabled: e.target.checked })
-                }
-                className="w-5 h-5 accent-[#F0B90B]"
-              />
-            </label>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
-              <div>
-                <label className="block text-[11px] text-[#848E9C] mb-1">Deduction %</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={25}
-                  value={planDraft.adminDeductionPct}
-                  onChange={(e) =>
-                    setPlanDraft({ ...planDraft, adminDeductionPct: Number(e.target.value) || 0 })
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={Boolean(snapshot.googleAuthenticatorEnabled)}
+                  disabled={busyKey === 'toggle-google-auth'}
+                  onClick={() =>
+                    handleToggleGoogleAuthenticator(!Boolean(snapshot.googleAuthenticatorEnabled))
                   }
-                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#848E9C] mb-1">Silver Instant ($)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={planDraft.silverInstantUsdt}
-                  onChange={(e) =>
-                    setPlanDraft({ ...planDraft, silverInstantUsdt: Number(e.target.value) || 0 })
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50 ${
+                    snapshot.googleAuthenticatorEnabled
+                      ? 'bg-[#0ECB81] border-[#0ECB81]'
+                      : 'bg-[#2B3139] border-[#363C45]'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-[#0B0E11] transition-transform ${
+                      snapshot.googleAuthenticatorEnabled ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  disabled={busyKey === 'toggle-google-auth'}
+                  onClick={() =>
+                    handleToggleGoogleAuthenticator(!Boolean(snapshot.googleAuthenticatorEnabled))
                   }
-                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#848E9C] mb-1">Silver Weekly ($)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={planDraft.silverWeeklyUsdt}
-                  onChange={(e) =>
-                    setPlanDraft({ ...planDraft, silverWeeklyUsdt: Number(e.target.value) || 0 })
-                  }
-                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#848E9C] mb-1">Min Self Rank (USDT)</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={planDraft.minSelfInvestmentForRankUsdt}
-                  onChange={(e) =>
-                    setPlanDraft({
-                      ...planDraft,
-                      minSelfInvestmentForRankUsdt: Number(e.target.value) || 200,
-                    })
-                  }
-                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
-                />
+                  className={`px-4 h-9 rounded-xl font-bold text-xs cursor-pointer disabled:opacity-50 ${
+                    snapshot.googleAuthenticatorEnabled
+                      ? 'bg-[#F6465D]/15 hover:bg-[#F6465D]/25 border border-[#F6465D]/40 text-[#F6465D]'
+                      : 'bg-[#0ECB81] hover:bg-[#10D88B] text-[#0B0E11]'
+                  }`}
+                >
+                  {busyKey === 'toggle-google-auth'
+                    ? 'Updating...'
+                    : snapshot.googleAuthenticatorEnabled
+                    ? 'Disable for Members'
+                    : 'Enable for All Members'}
+                </button>
               </div>
             </div>
           </div>
 
-          <button
-            type="submit"
-            disabled={busyKey === 'save-plan'}
-            className="px-6 h-11 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-sm"
+          <form onSubmit={handleSavePlan} className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-6 space-y-5">
+            <div>
+              <h2 className="text-base font-bold text-[#EAECEF]">
+                Global Trade Engine Business Plan & Deduction Rules
+              </h2>
+              <p className="text-xs text-[#848E9C] mt-0.5">
+                Changes made here apply platform-wide across all user accounts for Smart Yield Returns and Rank Rewards.
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
+                <div>
+                  <div className="text-sm font-semibold text-[#EAECEF]">
+                    Admin Deduction (10% Option)
+                  </div>
+                  <div className="text-xs text-[#848E9C]">
+                    Deduct {planDraft.adminDeductionPct}% on Smart Yield Returns profits and Rank Rewards.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={planDraft.adminDeductionEnabled}
+                  onChange={(e) =>
+                    setPlanDraft({ ...planDraft, adminDeductionEnabled: e.target.checked })
+                  }
+                  className="w-5 h-5 accent-[#F0B90B]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
+                <div>
+                  <div className="text-sm font-semibold text-[#EAECEF]">
+                    Equal or Higher Leg Matching
+                  </div>
+                  <div className="text-xs text-[#848E9C]">
+                    Allow Rank Reward qualification when Strong Leg and Weaker Leg match equal to or higher than target.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={planDraft.equalOrHigherMatching}
+                  onChange={(e) =>
+                    setPlanDraft({ ...planDraft, equalOrHigherMatching: e.target.checked })
+                  }
+                  className="w-5 h-5 accent-[#F0B90B]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
+                <div>
+                  <div className="text-sm font-semibold text-[#F0B90B]">
+                    Silver Rank Admin Option ($5K Strong / $5K Weaker)
+                  </div>
+                  <div className="text-xs text-[#848E9C]">
+                    Enable Silver Rank $100 Instant + $25 × 10 Weeks payout tier.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={planDraft.silverRankAdminOptionEnabled}
+                  onChange={(e) =>
+                    setPlanDraft({ ...planDraft, silverRankAdminOptionEnabled: e.target.checked })
+                  }
+                  className="w-5 h-5 accent-[#F0B90B]"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">Deduction %</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={25}
+                    value={planDraft.adminDeductionPct}
+                    onChange={(e) =>
+                      setPlanDraft({ ...planDraft, adminDeductionPct: Number(e.target.value) || 0 })
+                    }
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">Silver Instant ($)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={planDraft.silverInstantUsdt}
+                    onChange={(e) =>
+                      setPlanDraft({ ...planDraft, silverInstantUsdt: Number(e.target.value) || 0 })
+                    }
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">Silver Weekly ($)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={planDraft.silverWeeklyUsdt}
+                    onChange={(e) =>
+                      setPlanDraft({ ...planDraft, silverWeeklyUsdt: Number(e.target.value) || 0 })
+                    }
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">Min Self Rank (USDT)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={planDraft.minSelfInvestmentForRankUsdt}
+                    onChange={(e) =>
+                      setPlanDraft({
+                        ...planDraft,
+                        minSelfInvestmentForRankUsdt: Number(e.target.value) || 200,
+                      })
+                    }
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] rounded-lg text-sm font-mono text-[#EAECEF]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyKey === 'save-plan'}
+              className="px-6 h-11 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-sm"
+            >
+              {busyKey === 'save-plan' ? 'Saving Platform Rules...' : 'Apply Global Business Plan Settings'}
+            </button>
+          </form>
+
+          <form
+            onSubmit={handleAdminSelfPasswordReset}
+            className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-6 space-y-4"
           >
-            {busyKey === 'save-plan' ? 'Saving Platform Rules...' : 'Apply Global Business Plan Settings'}
-          </button>
-        </form>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#EAECEF] flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[#F0B90B]" />
+                  <span>Super Admin Password &amp; Reset Variable (TE-ADMIN-0001)</span>
+                </h3>
+                <p className="text-xs text-[#848E9C] mt-0.5">
+                  Configure <code className="text-[#EAECEF]">SUPER_ADMIN_PASSWORD</code> or{' '}
+                  <code className="text-[#EAECEF]">ADMIN_PASSWORD_RESET_KEY</code> in Secrets, or rotate your admin password below.
+                </p>
+              </div>
+              {adminPwStatus && (
+                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <span
+                    className={`px-2 py-1 rounded border ${
+                      adminPwStatus.resetKeyConfigured
+                        ? 'border-[#0ECB81]/40 text-[#0ECB81] bg-[#0ECB81]/10'
+                        : 'border-[#2B3139] text-[#848E9C] bg-[#0B0E11]'
+                    }`}
+                  >
+                    ADMIN_PASSWORD_RESET_KEY: {adminPwStatus.resetKeyConfigured ? 'SET' : 'UNSET'}
+                  </span>
+                  <span
+                    className={`px-2 py-1 rounded border ${
+                      adminPwStatus.envPasswordOverrideActive
+                        ? 'border-[#F0B90B]/40 text-[#F0B90B] bg-[#F0B90B]/10'
+                        : 'border-[#2B3139] text-[#848E9C] bg-[#0B0E11]'
+                    }`}
+                  >
+                    SUPER_ADMIN_PASSWORD: {adminPwStatus.envPasswordOverrideActive ? 'OVERRIDE' : 'UNSET'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1 p-1 bg-[#0B0E11] border border-[#2B3139] rounded-xl max-w-sm">
+              <button
+                type="button"
+                onClick={() => setAdminPwMethod('CURRENT_PASSWORD')}
+                className={`h-8 rounded-lg text-xs font-semibold transition-colors ${
+                  adminPwMethod === 'CURRENT_PASSWORD'
+                    ? 'bg-[#2B3139] text-[#F0B90B]'
+                    : 'text-[#848E9C] hover:text-[#EAECEF]'
+                }`}
+              >
+                Current Password
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdminPwMethod('RESET_KEY')}
+                className={`h-8 rounded-lg text-xs font-semibold transition-colors ${
+                  adminPwMethod === 'RESET_KEY'
+                    ? 'bg-[#2B3139] text-[#F0B90B]'
+                    : 'text-[#848E9C] hover:text-[#EAECEF]'
+                }`}
+              >
+                Reset Key Variable
+              </button>
+            </div>
+
+            <div className="grid sm:grid-cols-3 gap-3">
+              {adminPwMethod === 'CURRENT_PASSWORD' ? (
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">Current Password</label>
+                  <input
+                    type="password"
+                    required
+                    value={adminCurrentPw}
+                    onChange={(e) => setAdminCurrentPw(e.target.value)}
+                    placeholder="Current password"
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm text-[#EAECEF] outline-none"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">ADMIN_PASSWORD_RESET_KEY</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={adminResetVarKey}
+                    onChange={(e) => setAdminResetVarKey(e.target.value)}
+                    placeholder="Secret reset key"
+                    className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-[11px] text-[#848E9C] mb-1">New Password (min 8)</label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  value={adminNextPw}
+                  onChange={(e) => setAdminNextPw(e.target.value)}
+                  placeholder="Minimum 8 chars"
+                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm text-[#EAECEF] outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-[#848E9C] mb-1">Confirm New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  value={adminConfirmPw}
+                  onChange={(e) => setAdminConfirmPw(e.target.value)}
+                  placeholder="Repeat new password"
+                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm text-[#EAECEF] outline-none"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyKey === 'admin-pw-reset'}
+              className="px-5 h-10 rounded-xl bg-[#2B3139] hover:bg-[#363C46] disabled:opacity-50 text-[#EAECEF] font-bold text-xs"
+            >
+              {busyKey === 'admin-pw-reset' ? 'Updating Admin Password...' : 'Update Super Admin Password'}
+            </button>
+          </form>
+
+          {/* Platform & Member Data Reset Variable (PLATFORM_DATA_RESET_KEY) */}
+          <form
+            onSubmit={handleAdminPlatformDataReset}
+            className="bg-[#181A20] border border-[#F6465D]/40 rounded-2xl p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#F6465D] flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4" />
+                  <span>Platform &amp; Member Data Reset (PLATFORM_DATA_RESET_KEY)</span>
+                </h3>
+                <p className="text-xs text-[#848E9C] mt-1 max-w-2xl">
+                  Configure <code className="text-[#EAECEF]">PLATFORM_DATA_RESET_KEY</code> in server Secrets (minimum 8 characters) to reset individual Member Panel accounts or execute a complete Admin Panel factory reset across all data.
+                </p>
+              </div>
+              {dataResetStatus && (
+                <span
+                  className={`px-2.5 py-1 rounded border text-[10px] font-mono font-bold shrink-0 ${
+                    dataResetStatus.resetKeyConfigured
+                      ? 'border-[#0ECB81]/40 text-[#0ECB81] bg-[#0ECB81]/10'
+                      : 'border-[#2B3139] text-[#848E9C] bg-[#0B0E11]'
+                  }`}
+                >
+                  PLATFORM_DATA_RESET_KEY: {dataResetStatus.resetKeyConfigured ? 'CONFIGURED' : 'UNSET'}
+                </span>
+              )}
+            </div>
+
+            <div className="grid sm:grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminDataResetMode('RESET_MEMBER_DATA');
+                  setAdminDataResetConfirm('');
+                }}
+                className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                  adminDataResetMode === 'RESET_MEMBER_DATA'
+                    ? 'bg-[#F0B90B]/10 border-[#F0B90B]'
+                    : 'bg-[#0B0E11] border-[#2B3139] hover:border-[#363C45]'
+                }`}
+              >
+                <div className="text-xs font-bold text-[#EAECEF]">
+                  1. Reset Member Data
+                </div>
+                <p className="text-[11px] text-[#848E9C] mt-1">
+                  Clears one member&apos;s balances, orders, Smart Yield cycles, KYC &amp; cases. Keeps UID &amp; login.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminDataResetMode('DELETE_MEMBER_ACCOUNT');
+                  setAdminDataResetConfirm('');
+                }}
+                className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                  adminDataResetMode === 'DELETE_MEMBER_ACCOUNT'
+                    ? 'bg-[#F0B90B]/10 border-[#F0B90B]'
+                    : 'bg-[#0B0E11] border-[#2B3139] hover:border-[#363C45]'
+                }`}
+              >
+                <div className="text-xs font-bold text-[#EAECEF]">
+                  2. Delete Member Account
+                </div>
+                <p className="text-[11px] text-[#848E9C] mt-1">
+                  Permanently removes one member account from Cloud SQL &amp; local database (cannot delete Root Admin).
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminDataResetMode('COMPLETE_PLATFORM_RESET');
+                  setAdminDataResetConfirm('');
+                }}
+                className={`text-left p-3.5 rounded-xl border transition-colors cursor-pointer ${
+                  adminDataResetMode === 'COMPLETE_PLATFORM_RESET'
+                    ? 'bg-[#F6465D]/15 border-[#F6465D]'
+                    : 'bg-[#0B0E11] border-[#2B3139] hover:border-[#363C45]'
+                }`}
+              >
+                <div className="text-xs font-bold text-[#F6465D]">
+                  3. Complete Platform Reset
+                </div>
+                <p className="text-[11px] text-[#848E9C] mt-1">
+                  Wipes ALL member accounts, trades, Smart Yield cycles, transactions &amp; cases; resets TE-ADMIN-0001 to genesis.
+                </p>
+              </button>
+            </div>
+
+            {adminDataResetMode === 'COMPLETE_PLATFORM_RESET' && (
+              <label className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0B0E11] border border-[#2B3139] cursor-pointer">
+                <div>
+                  <div className="text-xs font-semibold text-[#EAECEF]">
+                    Also Reset Platform Settings (BSC Treasury &amp; Google Authenticator Toggle)
+                  </div>
+                  <div className="text-[11px] text-[#848E9C]">
+                    When checked, restores BSC Treasury config, Global Business Plan rules, and Google Authenticator visibility (disabled) back to factory defaults.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={adminResetPlatformConfigs}
+                  onChange={(e) => setAdminResetPlatformConfigs(e.target.checked)}
+                  className="w-4 h-4 accent-[#F6465D]"
+                />
+              </label>
+            )}
+
+            <div className="grid sm:grid-cols-3 gap-3">
+              {adminDataResetMode !== 'COMPLETE_PLATFORM_RESET' && (
+                <div>
+                  <label className="block text-[11px] text-[#848E9C] mb-1">
+                    Target Member UID
+                  </label>
+                  <UidInput
+                    value={adminDataResetUid}
+                    onChange={setAdminDataResetUid}
+                    placeholder="e.g. 12345678"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] text-[#848E9C] mb-1">
+                  PLATFORM_DATA_RESET_KEY
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={adminDataResetKey}
+                  onChange={(e) => setAdminDataResetKey(e.target.value)}
+                  placeholder="Secret data reset key"
+                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F6465D] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] text-[#848E9C] mb-1">
+                  Type{' '}
+                  <span className="font-mono font-bold text-[#EAECEF]">
+                    {adminDataResetMode === 'COMPLETE_PLATFORM_RESET'
+                      ? 'COMPLETE RESET'
+                      : adminDataResetMode === 'DELETE_MEMBER_ACCOUNT'
+                      ? 'DELETE ACCOUNT'
+                      : 'RESET MEMBER'}
+                  </span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={adminDataResetConfirm}
+                  onChange={(e) => setAdminDataResetConfirm(e.target.value)}
+                  placeholder={
+                    adminDataResetMode === 'COMPLETE_PLATFORM_RESET'
+                      ? 'COMPLETE RESET'
+                      : adminDataResetMode === 'DELETE_MEMBER_ACCOUNT'
+                      ? 'DELETE ACCOUNT'
+                      : 'RESET MEMBER'
+                  }
+                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F6465D] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={busyKey === 'admin-data-reset'}
+              className="px-5 h-10 rounded-xl bg-[#F6465D] hover:bg-[#FF5B71] disabled:opacity-50 text-white font-bold text-xs cursor-pointer inline-flex items-center gap-2"
+            >
+              <Trash2 className="w-4 h-4" />
+              <span>
+                {busyKey === 'admin-data-reset'
+                  ? 'Executing Reset...'
+                  : adminDataResetMode === 'COMPLETE_PLATFORM_RESET'
+                  ? 'Execute Complete Platform Reset'
+                  : adminDataResetMode === 'DELETE_MEMBER_ACCOUNT'
+                  ? 'Delete Target Member Account'
+                  : 'Reset Target Member Data'}
+              </span>
+            </button>
+          </form>
+        </div>
       )}
 
       {/* TAB: LEENA SUPPORT CASES & RESOLUTION */}
@@ -2312,10 +2892,10 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
             <div>
               <h2 className="text-base font-bold text-[#EAECEF] flex items-center gap-2">
                 <MessageSquare className="w-5 h-5 text-[#F0B90B]" />
-                <span>Leena Escalation &amp; Support Cases ({(snapshot.supportCases || []).length})</span>
+                <span>Lucia Escalation &amp; Support Cases ({(snapshot.supportCases || []).length})</span>
               </h2>
               <p className="text-xs text-[#848E9C] mt-0.5">
-                Cases created automatically by Leena when a user asks for unresolved or Admin-only assistance. Review account snapshots and record your resolution note.
+                Cases created automatically by Lucia when a user asks for unresolved or Admin-only assistance. Review account snapshots and record your resolution note.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -2426,7 +3006,7 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
 
                       {/* Question & Transcript */}
                       <div className="space-y-2">
-                        <div className="text-xs font-semibold text-[#848E9C]">Member Query &amp; Leena Transcript:</div>
+                        <div className="text-xs font-semibold text-[#848E9C]">Member Query &amp; Lucia Transcript:</div>
                         <div className="bg-[#0B0E11] border border-[#2B3139] rounded-xl p-3 space-y-2 max-h-48 overflow-y-auto text-xs">
                           {(c.transcript && c.transcript.length > 0
                             ? c.transcript
@@ -2441,7 +3021,7 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                               }`}
                             >
                               <span className="font-mono font-bold text-[10px] uppercase mr-2 text-[#F0B90B]">
-                                {msg.role === 'user' ? c.userUid : 'Leena'}:
+                                {msg.role === 'user' ? c.userUid : 'Lucia'}:
                               </span>
                               <span className="whitespace-pre-wrap">{msg.text}</span>
                             </div>

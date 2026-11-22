@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { eq, inArray, ne } from 'drizzle-orm';
 import type { TradingState } from '../types/trading.ts';
-import { db } from './index.ts';
+import { db, withPgRetry } from './index.ts';
 import {
   teAccounts,
   teFixedInvestments,
+  teSupportCases,
   teSystemConfig,
   teWalletTransactions,
 } from './schema.ts';
@@ -20,7 +21,7 @@ export interface StoredAccountRow {
 
 export async function fetchAllAccountsFromPg(): Promise<StoredAccountRow[]> {
   try {
-    const rows = await db.select().from(teAccounts);
+    const rows = await withPgRetry(() => db.select().from(teAccounts));
     return rows.map((row) => ({
       id: row.id,
       firebaseUid: row.firebaseUid ?? undefined,
@@ -38,7 +39,8 @@ export async function fetchAllAccountsFromPg(): Promise<StoredAccountRow[]> {
 export async function upsertAccountsToPg(records: StoredAccountRow[]): Promise<void> {
   if (records.length === 0) return;
   try {
-    await db.transaction(async (tx) => {
+    await withPgRetry(() =>
+      db.transaction(async (tx) => {
       const now = new Date();
       for (const rec of records) {
         const u = rec.state.user;
@@ -146,7 +148,8 @@ export async function upsertAccountsToPg(records: StoredAccountRow[]): Promise<v
             });
         }
       }
-    });
+      })
+    );
   } catch (error) {
     console.error('Database write failed while persisting accounts:', error);
     throw new Error('Database write failed. Please try again later.', { cause: error });
@@ -155,32 +158,34 @@ export async function upsertAccountsToPg(records: StoredAccountRow[]): Promise<v
 
 export async function getOrCreatePersistentSessionSecretInPg(): Promise<string> {
   try {
-    const existing = await db
-      .select()
-      .from(teSystemConfig)
-      .where(eq(teSystemConfig.key, 'session_secret'));
-    if (existing[0]?.value && existing[0].value.length >= 64) {
-      return existing[0].value;
-    }
+    return await withPgRetry(async () => {
+      const existing = await db
+        .select()
+        .from(teSystemConfig)
+        .where(eq(teSystemConfig.key, 'session_secret'));
+      if (existing[0]?.value && existing[0].value.length >= 64) {
+        return existing[0].value;
+      }
 
-    const candidate = crypto.randomBytes(64).toString('hex');
-    await db
-      .insert(teSystemConfig)
-      .values({
-        key: 'session_secret',
-        value: candidate,
-        updatedAt: new Date(),
-      })
-      .onConflictDoNothing({ target: teSystemConfig.key });
+      const candidate = crypto.randomBytes(64).toString('hex');
+      await db
+        .insert(teSystemConfig)
+        .values({
+          key: 'session_secret',
+          value: candidate,
+          updatedAt: new Date(),
+        })
+        .onConflictDoNothing({ target: teSystemConfig.key });
 
-    const confirmed = await db
-      .select()
-      .from(teSystemConfig)
-      .where(eq(teSystemConfig.key, 'session_secret'));
-    if (confirmed[0]?.value) {
-      return confirmed[0].value;
-    }
-    return candidate;
+      const confirmed = await db
+        .select()
+        .from(teSystemConfig)
+        .where(eq(teSystemConfig.key, 'session_secret'));
+      if (confirmed[0]?.value) {
+        return confirmed[0].value;
+      }
+      return candidate;
+    });
   } catch (error) {
     console.error('Database query failed while loading session secret:', error);
     throw new Error('Database query failed. Please try again later.', { cause: error });
@@ -189,10 +194,9 @@ export async function getOrCreatePersistentSessionSecretInPg(): Promise<string> 
 
 export async function getSystemConfigValueInPg(key: string): Promise<string | null> {
   try {
-    const rows = await db
-      .select()
-      .from(teSystemConfig)
-      .where(eq(teSystemConfig.key, key));
+    const rows = await withPgRetry(() =>
+      db.select().from(teSystemConfig).where(eq(teSystemConfig.key, key))
+    );
     return rows[0]?.value ?? null;
   } catch (error) {
     console.error(`Database query failed while reading system config (${key}):`, error);
@@ -202,22 +206,93 @@ export async function getSystemConfigValueInPg(key: string): Promise<string | nu
 
 export async function setSystemConfigValueInPg(key: string, value: string): Promise<void> {
   try {
-    await db
-      .insert(teSystemConfig)
-      .values({
-        key,
-        value,
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: teSystemConfig.key,
-        set: {
+    await withPgRetry(() =>
+      db
+        .insert(teSystemConfig)
+        .values({
+          key,
           value,
           updatedAt: new Date(),
-        },
-      });
+        })
+        .onConflictDoUpdate({
+          target: teSystemConfig.key,
+          set: {
+            value,
+            updatedAt: new Date(),
+          },
+        })
+    );
   } catch (error) {
     console.error(`Database write failed while saving system config (${key}):`, error);
     throw new Error('Failed to save system configuration to database.', { cause: error });
   }
 }
+
+export async function resetAccountChildLedgersInPg(
+  accountId: string,
+  clearSupportCases = false
+): Promise<void> {
+  try {
+    await withPgRetry(() =>
+      db.transaction(async (tx) => {
+        await tx
+          .delete(teWalletTransactions)
+          .where(eq(teWalletTransactions.accountId, accountId));
+        await tx
+          .delete(teFixedInvestments)
+          .where(eq(teFixedInvestments.accountId, accountId));
+        if (clearSupportCases) {
+          await tx
+            .delete(teSupportCases)
+            .where(eq(teSupportCases.userId, accountId));
+        }
+      })
+    );
+  } catch (error) {
+    console.error(`Database delete failed while resetting ledgers for account (${accountId}):`, error);
+    throw new Error('Failed to reset account ledger records in database.', { cause: error });
+  }
+}
+
+export async function deleteAccountFromPg(accountId: string): Promise<void> {
+  try {
+    await withPgRetry(() =>
+      db.transaction(async (tx) => {
+        await tx
+          .delete(teSupportCases)
+          .where(eq(teSupportCases.userId, accountId));
+        await tx
+          .delete(teAccounts)
+          .where(eq(teAccounts.id, accountId));
+      })
+    );
+  } catch (error) {
+    console.error(`Database delete failed while removing account (${accountId}):`, error);
+    throw new Error('Failed to delete member account from database.', { cause: error });
+  }
+}
+
+export async function completePlatformResetInPg(
+  superAdminId: string,
+  resetPlatformConfigs = false
+): Promise<void> {
+  try {
+    await withPgRetry(() =>
+      db.transaction(async (tx) => {
+        await tx.delete(teSupportCases);
+        await tx.delete(teWalletTransactions);
+        await tx.delete(teFixedInvestments);
+        await tx.delete(teAccounts).where(ne(teAccounts.id, superAdminId));
+        if (resetPlatformConfigs) {
+          await tx
+            .delete(teSystemConfig)
+            .where(inArray(teSystemConfig.key, ['bsc_treasury_config', 'google_authenticator_enabled']));
+        }
+      })
+    );
+  } catch (error) {
+    console.error('Database transaction failed during complete platform reset:', error);
+    throw new Error('Failed to execute complete platform reset in database.', { cause: error });
+  }
+}
+

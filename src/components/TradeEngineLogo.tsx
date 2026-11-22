@@ -12,13 +12,17 @@ export const TradeEngineLogo: React.FC<TradeEngineLogoProps> = ({
   const iconDim = size === 'sm' ? 28 : size === 'lg' ? 42 : 32;
   const textClass =
     size === 'sm'
-      ? 'text-base font-bold tracking-tight'
+      ? 'text-[13px] sm:text-base font-bold tracking-tight'
       : size === 'lg'
       ? 'text-2xl font-extrabold tracking-tight'
       : 'text-lg font-bold tracking-tight';
 
   return (
-    <div className="inline-flex items-center gap-2.5 select-none shrink-0">
+    <div
+      className={`inline-flex items-center select-none shrink-0 ${
+        size === 'sm' ? 'gap-1.5 sm:gap-2.5' : 'gap-2.5'
+      }`}
+    >
       <svg
         width={iconDim}
         height={iconDim}
@@ -26,7 +30,7 @@ export const TradeEngineLogo: React.FC<TradeEngineLogoProps> = ({
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         aria-hidden="true"
-        className="shrink-0"
+        className={`shrink-0 ${size === 'sm' ? 'w-[22px] h-[22px] sm:w-[28px] sm:h-[28px]' : ''}`}
       >
         <defs>
           <linearGradient id="teGoldPrimary" x1="6" y1="4" x2="42" y2="44" gradientUnits="userSpaceOnUse">

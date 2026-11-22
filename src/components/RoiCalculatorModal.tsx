@@ -72,9 +72,9 @@ export const RoiCalculatorModal: React.FC<RoiCalculatorModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close ROI on ROI calculator"
-            className="w-8 h-8 rounded-lg bg-[#181A20] border border-[#2B3139] hover:border-[#F0B90B] text-[#848E9C] hover:text-[#EAECEF] flex items-center justify-center shrink-0 cursor-pointer"
+            className="w-8 h-8 rounded-lg bg-[#F6465D] hover:bg-[#E0394E] border border-[#F6465D] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4 stroke-[2.5]" />
           </button>
         </div>
 

@@ -24,7 +24,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
   const [messages, setMessages] = useState<SupportChatMessage[]>([
     {
       role: 'assistant',
-      text: 'Hello! I am Leena, your Trade Engine public assistant. Ask me anything about Wealth Plan timeframes (56D / 28D / 14D / 7D), Instant 12-Level ROI-on-ROI, Rank Rewards, or KYC Crypto Wallets. Enter your TE- User ID above if you want me to check your account status immediately.',
+      text: 'Hello! I am Lucia, your Trade Engine public assistant. Ask me anything about Wealth Plan timeframes (56D / 28D / 14D / 7D), Instant 12-Level ROI-on-ROI, Rank Rewards, or KYC Crypto Wallets. Enter your TE- User ID above if you want me to check your account status immediately.',
       timestamp: new Date().toISOString(),
     },
   ]);
@@ -58,7 +58,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
         reply: string;
         escalated: boolean;
         caseRecord: SupportCaseRecord | null;
-      }>('/api/chat/public-leena', {
+      }>('/api/chat/public-lucia', {
         method: 'POST',
         body: JSON.stringify({
           question: q,
@@ -78,7 +78,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
         setLastCreatedCase(res.caseRecord);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to reach Leena right now.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reach Lucia right now.');
     } finally {
       setSending(false);
     }
@@ -133,7 +133,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Leena Public Chatbot"
+      aria-label="Lucia Public Chatbot"
     >
       <div
         className="bg-[#181A20] border border-[#2B3139] rounded-2xl w-full max-w-xl h-[84vh] max-h-[680px] flex flex-col shadow-2xl overflow-hidden"
@@ -147,7 +147,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-[#EAECEF]">Leena — Chatbot Options</span>
+                <span className="text-sm font-bold text-[#EAECEF]">Lucia — Chatbot Options</span>
                 <span className="px-1.5 py-0.5 rounded bg-[#0ECB81]/15 text-[#0ECB81] text-[10px] font-bold">
                   PUBLIC & UID CHECK
                 </span>
@@ -162,7 +162,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
             type="button"
             onClick={onClose}
             className="w-8 h-8 rounded-lg flex items-center justify-center text-[#848E9C] hover:text-[#EAECEF] hover:bg-[#2B3139] shrink-0"
-            aria-label="Close Leena chatbot"
+            aria-label="Close Lucia chatbot"
           >
             <X className="w-4 h-4" />
           </button>
@@ -234,7 +234,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
                   }`}
                 >
                   {!isUser && (
-                    <div className="text-[10px] font-bold text-[#0ECB81] mb-1">Leena · Trade Engine</div>
+                    <div className="text-[10px] font-bold text-[#0ECB81] mb-1">Lucia · Trade Engine</div>
                   )}
                   <div>{msg.text}</div>
                   {msg.caseNumber && (
@@ -254,7 +254,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
           {sending && (
             <div className="flex justify-start">
               <div className="bg-[#0B0E11] border border-[#2B3139] rounded-2xl px-3.5 py-2.5 text-xs text-[#848E9C]">
-                Leena is checking Trade Engine records...
+                Lucia is checking Trade Engine records...
               </div>
             </div>
           )}
@@ -280,7 +280,7 @@ export const PublicLeenaModal: React.FC<PublicLeenaModalProps> = ({ open, onClos
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask Leena about Business Plan, UID status, or payouts..."
+              placeholder="Ask Lucia about Business Plan, UID status, or payouts..."
               className="flex-1 px-3 py-2.5 rounded-xl bg-[#181A20] border border-[#2B3139] text-xs text-[#EAECEF] focus:outline-none focus:border-[#0ECB81]"
             />
             <button

@@ -61,19 +61,26 @@ export function getBscChainId(network: BscNetworkMode): number {
   return network === 'BSC_TESTNET' ? BSC_TESTNET_CHAIN_ID : BSC_MAINNET_CHAIN_ID;
 }
 
+export const DEFAULT_COMPANY_BEP20_TREASURY_ADDRESS =
+  '0x88A4E1E13545e30B0b388B6a6bdf2A1b90Cff289';
+
 export function getDefaultBscTreasuryConfig(): BscTreasuryConfig {
   const signer = getHotWalletSignerInfo();
   const envRpc = (process.env.BSC_RPC_URL || '').trim();
+  const defaultCompanyAddress =
+    normalizeEvmAddress(process.env.BSC_COMPANY_DEPOSIT_ADDRESS) ||
+    signer.signerAddress ||
+    DEFAULT_COMPANY_BEP20_TREASURY_ADDRESS;
   return {
-    enabled: false,
+    enabled: Boolean(defaultCompanyAddress),
     network: 'BSC_MAINNET',
     rpcUrl: envRpc || BSC_MAINNET_FALLBACK_RPCS[0],
     usdtContractAddress: BSC_MAINNET_USDT_CONTRACT,
     usdtDecimals: 18,
-    companyDepositAddress: '',
-    hotWalletAddress: signer.signerAddress || '',
+    companyDepositAddress: defaultCompanyAddress,
+    hotWalletAddress: signer.signerAddress || defaultCompanyAddress,
     minConfirmations: 3,
-    autoPayoutOnMaturity: false,
+    autoPayoutOnMaturity: true,
     updatedAt: new Date().toISOString(),
   };
 }

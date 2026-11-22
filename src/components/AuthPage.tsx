@@ -11,7 +11,6 @@ import {
   Mail,
   MessageSquare,
   Phone,
-  ShieldCheck,
   User,
 } from 'lucide-react';
 import type { MarketPair, TradingState, UserProfile } from '../types/trading';
@@ -22,33 +21,6 @@ import { UidInput, formatUidWithPrefix } from './UidInput';
 const PublicLeenaModal = lazy(() =>
   import('./PublicLeenaModal').then((m) => ({ default: m.PublicLeenaModal }))
 );
-
-type FirebaseAuthBundle = {
-  signInWithPopup: typeof import('firebase/auth').signInWithPopup;
-  auth: typeof import('../lib/firebase').auth;
-  googleAuthProvider: typeof import('../lib/firebase').googleAuthProvider;
-};
-
-let cachedFirebaseBundle: FirebaseAuthBundle | null = null;
-let firebaseBundlePromise: Promise<FirebaseAuthBundle> | null = null;
-
-function loadFirebaseAuthBundle(): Promise<FirebaseAuthBundle> {
-  if (cachedFirebaseBundle) return Promise.resolve(cachedFirebaseBundle);
-  if (!firebaseBundlePromise) {
-    firebaseBundlePromise = Promise.all([
-      import('firebase/auth'),
-      import('../lib/firebase'),
-    ]).then(([authMod, fbMod]) => {
-      cachedFirebaseBundle = {
-        signInWithPopup: authMod.signInWithPopup,
-        auth: fbMod.auth,
-        googleAuthProvider: fbMod.googleAuthProvider,
-      };
-      return cachedFirebaseBundle;
-    });
-  }
-  return firebaseBundlePromise;
-}
 
 const COUNTRY_CODES = [
   { code: '+1', label: 'US / CA (+1)' },
@@ -145,6 +117,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   // Recovery / Lost UID & Forgot Password state (Dual-factor: Email + Mobile)
+  const [recoverTab, setRecoverTab] = useState<'member' | 'admin'>('member');
   const [recoverEmail, setRecoverEmail] = useState('');
   const [recoverMobile, setRecoverMobile] = useState('');
   const [recoveryAccount, setRecoveryAccount] = useState<RecoveryResult | null>(null);
@@ -152,6 +125,15 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [copiedUid, setCopiedUid] = useState(false);
   const [recoveryMsg, setRecoveryMsg] = useState<string | null>(null);
+
+  // Super Admin password reset (backed by ADMIN_PASSWORD_RESET_KEY / SUPER_ADMIN_PASSWORD env vars)
+  const [adminResetKey, setAdminResetKey] = useState('');
+  const [adminNewPass, setAdminNewPass] = useState('');
+  const [adminConfirmPass, setAdminConfirmPass] = useState('');
+  const [adminResetStatus, setAdminResetStatus] = useState<{
+    envPasswordOverrideActive: boolean;
+    resetKeyConfigured: boolean;
+  } | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -254,46 +236,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     }
   };
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      loadFirebaseAuthBundle().catch(() => undefined);
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, []);
-
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    setLoading(true);
-    try {
-      const fb = cachedFirebaseBundle || (await loadFirebaseAuthBundle());
-      const cred = await fb.signInWithPopup(fb.auth, fb.googleAuthProvider);
-      const idToken = await cred.user.getIdToken();
-      const res = await apiFetch<{ user: UserProfile; token: string; state?: TradingState }>(
-        '/api/auth/firebase',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${idToken}`,
-          },
-          body: JSON.stringify({
-            referralCode: formatUidWithPrefix(referralCode),
-          }),
-        }
-      );
-      setStoredToken(res.token);
-      await onAuthenticated(res.user, false, res.state);
-    } catch (err) {
-      const code = (err as { code?: string } | null)?.code;
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setError('Google sign-in popup was closed before completing authentication.');
-      } else {
-        setError(err instanceof Error ? err.message : 'Unable to sign in with Google.');
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleLookupAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -350,6 +292,58 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (mode !== 'recover' || recoverTab !== 'admin') return;
+    let active = true;
+    apiFetch<{ envPasswordOverrideActive: boolean; resetKeyConfigured: boolean }>(
+      '/api/auth/admin-reset/status'
+    )
+      .then((res) => {
+        if (active) setAdminResetStatus(res);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [mode, recoverTab]);
+
+  const handleAdminPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setRecoveryMsg(null);
+    if (adminNewPass.length < 8) {
+      setError('New Super Admin password must be at least 8 characters.');
+      return;
+    }
+    if (adminNewPass !== adminConfirmPass) {
+      setError('New Password and Confirm Password do not match.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await apiFetch<{ ok: true; tradeEngineUid: string }>('/api/auth/admin-reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          resetKey: adminResetKey.trim(),
+          newPassword: adminNewPass,
+          confirmPassword: adminConfirmPass,
+        }),
+      });
+      setRecoveryMsg(
+        `Super Admin (${res.tradeEngineUid}) password reset successfully. Sign in using your new password.`
+      );
+      setAdminResetKey('');
+      setAdminNewPass('');
+      setAdminConfirmPass('');
+      setLoginMethod('uid');
+      setLoginUid('TE-0001');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset Super Admin password.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
 
   return (
     <div className="min-h-screen bg-[#0B0E11] text-[#EAECEF] flex flex-col overflow-x-hidden">
@@ -367,12 +361,12 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           <button
             type="button"
             onClick={() => setLeenaOpen(true)}
-            aria-label="Chat with Leena"
-            title="Chat with Leena"
+            aria-label="Chat with Lucia"
+            title="Chat with Lucia"
             className="inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 sm:py-2 rounded-lg bg-[#0ECB81]/10 border border-[#0ECB81]/40 text-xs sm:text-sm font-semibold text-[#0ECB81] hover:bg-[#0ECB81]/20 transition-colors whitespace-nowrap cursor-pointer"
           >
             <MessageSquare className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden sm:inline">Leena</span>
+            <span className="hidden sm:inline">Lucia</span>
           </button>
           <button
             type="button"
@@ -498,6 +492,125 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
             {mode === 'recover' ? (
               <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-1 p-1 bg-[#0B0E11] border border-[#2B3139] rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoverTab('member');
+                      setError(null);
+                      setRecoveryMsg(null);
+                    }}
+                    className={`h-8 rounded-lg text-xs font-semibold transition-colors ${
+                      recoverTab === 'member'
+                        ? 'bg-[#2B3139] text-[#F0B90B]'
+                        : 'text-[#848E9C] hover:text-[#EAECEF]'
+                    }`}
+                  >
+                    Member Recovery
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoverTab('admin');
+                      setError(null);
+                      setRecoveryMsg(null);
+                    }}
+                    className={`h-8 rounded-lg text-xs font-semibold transition-colors ${
+                      recoverTab === 'admin'
+                        ? 'bg-[#2B3139] text-[#F0B90B]'
+                        : 'text-[#848E9C] hover:text-[#EAECEF]'
+                    }`}
+                  >
+                    Super Admin Reset
+                  </button>
+                </div>
+
+                {recoverTab === 'admin' ? (
+                  <form onSubmit={handleAdminPasswordReset} className="space-y-3.5">
+                    <div className="p-3 rounded-xl bg-[#0B0E11] border border-[#2B3139] text-[11px] text-[#848E9C] space-y-1.5">
+                      <div className="font-bold text-[#F0B90B]">
+                        Environment Variable Reset (TE-ADMIN-0001)
+                      </div>
+                      <p>
+                        Enter your server-configured <code className="text-[#EAECEF]">ADMIN_PASSWORD_RESET_KEY</code> variable from Secrets to set a new Super Admin password.
+                      </p>
+                      {adminResetStatus && (
+                        <div className="flex flex-wrap gap-2 pt-1 text-[10px] font-mono">
+                          <span
+                            className={`px-2 py-0.5 rounded border ${
+                              adminResetStatus.resetKeyConfigured
+                                ? 'border-[#0ECB81]/40 text-[#0ECB81] bg-[#0ECB81]/10'
+                                : 'border-[#F6465D]/40 text-[#F6465D] bg-[#F6465D]/10'
+                            }`}
+                          >
+                            ADMIN_PASSWORD_RESET_KEY: {adminResetStatus.resetKeyConfigured ? 'CONFIGURED' : 'NOT SET'}
+                          </span>
+                          {adminResetStatus.envPasswordOverrideActive && (
+                            <span className="px-2 py-0.5 rounded border border-[#F0B90B]/40 text-[#F0B90B] bg-[#F0B90B]/10">
+                              SUPER_ADMIN_PASSWORD OVERRIDE ACTIVE
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-[#848E9C] mb-1.5">
+                        ADMIN_PASSWORD_RESET_KEY
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        value={adminResetKey}
+                        onChange={(e) => setAdminResetKey(e.target.value)}
+                        placeholder="Enter server ADMIN_PASSWORD_RESET_KEY"
+                        className="w-full h-11 px-3.5 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-[#848E9C] mb-1.5">
+                        New Super Admin Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        maxLength={128}
+                        value={adminNewPass}
+                        onChange={(e) => setAdminNewPass(e.target.value)}
+                        placeholder="Minimum 8 characters"
+                        className="w-full h-11 px-3.5 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm text-[#EAECEF] outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-[#848E9C] mb-1.5">
+                        Confirm New Password
+                      </label>
+                      <input
+                        type="password"
+                        required
+                        minLength={8}
+                        maxLength={128}
+                        value={adminConfirmPass}
+                        onChange={(e) => setAdminConfirmPass(e.target.value)}
+                        placeholder="Re-enter new Super Admin password"
+                        className="w-full h-11 px-3.5 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm text-[#EAECEF] outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full h-10 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-60 text-[#0B0E11] font-bold text-sm transition-colors"
+                    >
+                      {loading ? 'Resetting Admin Password...' : 'Reset Super Admin Password'}
+                    </button>
+                  </form>
+                ) : (
+                <>
                 <form onSubmit={handleLookupAccount} className="space-y-3">
                   <div>
                     <label className="block text-xs font-medium text-[#848E9C] mb-1.5">
@@ -622,6 +735,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                       </button>
                     </form>
                   </div>
+                )}
+                </>
                 )}
               </div>
             ) : (
@@ -789,7 +904,6 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                           required
                           value={mobileNumber}
                           onChange={(e) => setMobileNumber(e.target.value.replace(/[^\d\s-]/g, ''))}
-                          placeholder="9876543210"
                           className="w-full h-11 pl-9 pr-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm font-mono text-[#EAECEF] outline-none transition-colors"
                         />
                       </div>
@@ -887,12 +1001,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     <UidInput
                       value={referralCode}
                       onChange={setReferralCode}
-                      placeholder="71210731 (or 0001 for Root Admin)"
+                      placeholder=""
                       className="h-11"
                     />
-                    <p className="text-[11px] text-[#848E9C] mt-1">
-                      Enter only the numeric digits of your sponsor’s Referral UID (+10.00 USDT promotion bonus for sponsor), or leave blank to link directly under Main Admin ID (TE-ADMIN-0001).
-                    </p>
                   </div>
                 )}
 
@@ -908,72 +1019,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     : 'Sign In to Terminal'}
                   {!loading && <ArrowRight className="w-4 h-4" />}
                 </button>
-
-                <div className="relative flex items-center py-1">
-                  <div className="flex-grow border-t border-[#2B3139]" />
-                  <span className="px-3 text-[10px] font-semibold uppercase tracking-wider text-[#848E9C]">
-                    Or
-                  </span>
-                  <div className="flex-grow border-t border-[#2B3139]" />
-                </div>
-
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={handleGoogleSignIn}
-                  className="w-full h-11 rounded-lg bg-[#0B0E11] hover:bg-[#2B3139] disabled:opacity-60 border border-[#2B3139] text-[#EAECEF] font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
-                >
-                  <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.3 0 6.08-1.09 8.105-2.96l-3.88-3.05c-1.09.73-2.48 1.16-4.225 1.16-3.25 0-6-2.19-6.98-5.14H1.01v3.15C3.02 21.14 7.18 24 12 24Z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.02 14.01c-.25-.73-.39-1.52-.39-2.33s.14-1.6.39-2.33V6.2H1.01C.37 7.47 0 8.9 0 11.68s.37 4.21 1.01 5.48l4.01-3.15Z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.8 0 3.41.62 4.68 1.83l3.51-3.51C18.075 1.19 15.295 0 12 0 7.18 0 3.02 2.86 1.01 6.84l4.01 3.15c.98-2.95 3.73-5.24 6.98-5.24Z"
-                    />
-                  </svg>
-                  Continue with Google
-                </button>
               </form>
             )}
-
-            <div className="mt-5 pt-5 border-t border-[#2B3139] space-y-2.5">
-              <div className="rounded-xl border border-[#F0B90B]/40 bg-[#F0B90B]/10 p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-[#F0B90B] inline-flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4" />
-                    Super Admin Back Office
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('login');
-                      setLoginMethod('uid');
-                      setLoginUid('TE-0001');
-                      setPassword('SuperAdmin@2026');
-                      setShowPassword(true);
-                      setError(null);
-                    }}
-                    className="px-2.5 py-1 rounded bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-[11px]"
-                  >
-                    Fill Super Admin UID &amp; Pass
-                  </button>
-                </div>
-                <div className="text-[11px] font-mono text-[#EAECEF] flex flex-wrap items-center justify-between gap-2">
-                  <span>UID: <strong className="text-[#F0B90B]">TE-ADMIN-0001 (TE-0001)</strong></span>
-                  <span>Password: <strong className="text-[#0ECB81]">SuperAdmin@2026</strong></span>
-                </div>
-              </div>
-            </div>
           </div>
         </section>
       </main>
@@ -981,11 +1028,11 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       <button
         type="button"
         onClick={() => setLeenaOpen(true)}
-        aria-label="Chat with Leena"
+        aria-label="Chat with Lucia"
         className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 px-4 py-3 rounded-full bg-[#0ECB81] text-[#0B0E11] font-bold text-xs shadow-2xl shadow-[#0ECB81]/25 hover:bg-[#0ECB81]/90 transition-transform active:scale-95 cursor-pointer"
       >
         <MessageSquare className="w-4 h-4" />
-        <span>Ask Leena</span>
+        <span>Ask Lucia</span>
       </button>
 
       {leenaOpen && (

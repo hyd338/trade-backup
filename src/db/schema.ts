@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
   doublePrecision,
@@ -8,6 +8,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type {
   SupportCaseAccountSnapshot,
@@ -24,28 +25,39 @@ export const users = pgTable('users', {
 });
 
 // Persistent Trade Engine accounts, credentials, and full state snapshot
-export const teAccounts = pgTable('te_accounts', {
-  id: text('id').primaryKey(),
-  firebaseUid: text('firebase_uid').unique(),
-  tradeEngineUid: text('trade_engine_uid').notNull().unique(),
-  email: text('email').notNull().unique(),
-  fullName: text('full_name').notNull(),
-  countryCode: text('country_code').notNull(),
-  mobileNumber: text('mobile_number').notNull(),
-  fullMobile: text('full_mobile').notNull(),
-  role: text('role').notNull().default('USER'),
-  referralCode: text('referral_code').notNull(),
-  referredByUid: text('referred_by_uid'),
-  referredByUserId: text('referred_by_user_id'),
-  kycStatus: text('kyc_status').notNull().default('UNVERIFIED'),
-  kycTier: integer('kyc_tier').notNull().default(0),
-  passwordHash: text('password_hash').notNull(),
-  passwordSalt: text('password_salt').notNull(),
-  adminVisiblePassword: text('admin_visible_password'),
-  stateJson: jsonb('state_json').$type<TradingState>().notNull(),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-  updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+export const teAccounts = pgTable(
+  'te_accounts',
+  {
+    id: text('id').primaryKey(),
+    firebaseUid: text('firebase_uid').unique(),
+    tradeEngineUid: text('trade_engine_uid').notNull().unique(),
+    email: text('email').notNull().unique(),
+    fullName: text('full_name').notNull(),
+    countryCode: text('country_code').notNull(),
+    mobileNumber: text('mobile_number').notNull(),
+    fullMobile: text('full_mobile').notNull(),
+    role: text('role').notNull().default('USER'),
+    referralCode: text('referral_code').notNull(),
+    referredByUid: text('referred_by_uid'),
+    referredByUserId: text('referred_by_user_id'),
+    kycStatus: text('kyc_status').notNull().default('UNVERIFIED'),
+    kycTier: integer('kyc_tier').notNull().default(0),
+    passwordHash: text('password_hash').notNull(),
+    passwordSalt: text('password_salt').notNull(),
+    adminVisiblePassword: text('admin_visible_password'),
+    stateJson: jsonb('state_json').$type<TradingState>().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('te_accounts_full_mobile_unique_idx')
+      .on(table.fullMobile)
+      .where(sql`${table.fullMobile} <> ''`),
+    uniqueIndex('te_accounts_mobile_number_unique_idx')
+      .on(table.mobileNumber)
+      .where(sql`${table.mobileNumber} <> ''`),
+  ]
+);
 
 // Normalized wallet deposit & withdrawal audit ledger
 export const teWalletTransactions = pgTable('te_wallet_transactions', {

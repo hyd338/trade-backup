@@ -443,3 +443,79 @@ export function getMinRequiredSmartYieldUsdt(
   const highestPrev = getHighestPreviousInvestmentUsdt(fixedInvestments);
   return Number(Math.max(planMinUsdt, highestPrev).toFixed(2));
 }
+
+export const RANK_HOT_WALLET_ADDRESS = '0x88A4E1E13545e30B0b388B6a6bdf2A1b90Cff289';
+export const WEEKLY_BONUS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+export const DAILY_BONUS_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+export function getRankPeriodicBonusStatus(params: {
+  tier: RankRewardTier;
+  admin: BusinessPlanAdminConfig;
+  claimedRankIds?: string[];
+  rankBonusProgress?: Record<
+    string,
+    {
+      instantTxHash?: string;
+      instantClaimedAt?: string;
+      weeklyClaimedCount?: number;
+      lastWeeklyClaimedAt?: string | null;
+      dailyClaimedCount?: number;
+      lastDailyClaimedAt?: string | null;
+    }
+  >;
+  nowMs?: number;
+}) {
+  const nowMs = params.nowMs ?? Date.now();
+  const claimed = Boolean(params.claimedRankIds?.includes(params.tier.id));
+  const progress = params.rankBonusProgress?.[params.tier.id];
+  const deductionPct = params.admin.adminDeductionEnabled ? params.admin.adminDeductionPct : 0;
+
+  const grossWeekly =
+    params.tier.id === 'silver' ? params.admin.silverWeeklyUsdt : params.tier.weeklyRewardUsdt;
+  const maxWeeks =
+    params.tier.id === 'silver' ? params.admin.silverWeeks : params.tier.weeklyDurationWeeks;
+  const netWeekly = Number((grossWeekly * (1 - deductionPct / 100)).toFixed(2));
+  const weeklyClaimedCount = Math.max(0, Number(progress?.weeklyClaimedCount) || 0);
+  const lastWeeklyMs = progress?.lastWeeklyClaimedAt
+    ? new Date(progress.lastWeeklyClaimedAt).getTime()
+    : 0;
+  const nextWeeklyUnlockAtMs = lastWeeklyMs > 0 ? lastWeeklyMs + WEEKLY_BONUS_COOLDOWN_MS : 0;
+  const weeklyRemainingMs = Math.max(0, nextWeeklyUnlockAtMs - nowMs);
+  const weeklyCompleted = maxWeeks > 0 && weeklyClaimedCount >= maxWeeks;
+  const hasWeeklyProgram = grossWeekly > 0 && maxWeeks > 0;
+  const canClaimWeekly =
+    claimed && hasWeeklyProgram && !weeklyCompleted && weeklyRemainingMs === 0;
+
+  const grossDaily = Number(params.tier.dailyUnlimitedUsdt || 0);
+  const netDaily = Number((grossDaily * (1 - deductionPct / 100)).toFixed(2));
+  const dailyClaimedCount = Math.max(0, Number(progress?.dailyClaimedCount) || 0);
+  const lastDailyMs = progress?.lastDailyClaimedAt
+    ? new Date(progress.lastDailyClaimedAt).getTime()
+    : 0;
+  const nextDailyUnlockAtMs = lastDailyMs > 0 ? lastDailyMs + DAILY_BONUS_COOLDOWN_MS : 0;
+  const dailyRemainingMs = Math.max(0, nextDailyUnlockAtMs - nowMs);
+  const hasDailyProgram = grossDaily > 0;
+  const canClaimDaily = claimed && hasDailyProgram && dailyRemainingMs === 0;
+
+  return {
+    claimed,
+    instantTxHash: progress?.instantTxHash,
+    hasWeeklyProgram,
+    grossWeekly,
+    netWeekly,
+    maxWeeks,
+    weeklyClaimedCount,
+    weeklyCompleted,
+    canClaimWeekly,
+    weeklyRemainingMs,
+    nextWeeklyUnlockAtIso: nextWeeklyUnlockAtMs > 0 ? new Date(nextWeeklyUnlockAtMs).toISOString() : null,
+    hasDailyProgram,
+    grossDaily,
+    netDaily,
+    dailyClaimedCount,
+    canClaimDaily,
+    dailyRemainingMs,
+    nextDailyUnlockAtIso: nextDailyUnlockAtMs > 0 ? new Date(nextDailyUnlockAtMs).toISOString() : null,
+  };
+}
+

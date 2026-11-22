@@ -1,36 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowUpRight,
-  Award,
-  Calculator,
+  Bot,
   CheckCircle2,
   Clock,
-  Crown,
   Lock,
-  RefreshCw,
   Settings2,
   ShieldCheck,
-  TrendingUp,
-  Unlock,
-  Users,
-  Wallet,
+  X,
 } from 'lucide-react';
 import {
   FAST_CYCLE_TEST_MODE,
   FIXED_INVESTMENT_PLANS,
-  LEVEL_COMMISSION_RULES,
-  LEVEL_UNLOCK_MILESTONES,
-  RANK_REWARD_TIERS,
-  computeFreshRankLegVolumes,
-  computeUnlockedLevels,
   formatCycleDurationLabel,
   getCycleDurationMs,
-  getCycleUnlockStatus,
   getHighestPreviousInvestmentUsdt,
   getMinRequiredSmartYieldUsdt,
   hasActiveSmartYieldPlan,
   isCycleUnlockedForUser,
-  isRankQualified,
 } from '../data/businessPlan';
 import type {
   AppRoute,
@@ -69,7 +55,22 @@ interface BusinessPlanViewProps {
     releasedPendingCommissionsCount?: number;
   } | void>;
   onSettle?: (orderId: string, simulateMaturity?: boolean) => Promise<void>;
-  onClaimRank?: (rankId: string) => Promise<void>;
+  onClaimRank?: (rankId: string) => Promise<{
+    netInstantUsdt?: number;
+    txHash?: string;
+    fromHotWallet?: string;
+    explorerUrl?: string;
+  } | void>;
+  onClaimRankBonus?: (
+    rankId: string,
+    bonusType: 'WEEKLY' | 'DAILY'
+  ) => Promise<{
+    netBonusUsdt?: number;
+    txHash?: string;
+    fromHotWallet?: string;
+    explorerUrl?: string;
+    cycleIndex?: number;
+  } | void>;
   onUpdateAdmin?: (payload: {
     admin?: Partial<BusinessPlanAdminConfig>;
     network?: Partial<NetworkTreeStats>;
@@ -102,7 +103,6 @@ const DEFAULT_PREVIEW_NETWORK: NetworkTreeStats = {
   totalLevelCommissionUsdt: 0,
 };
 
-type PlanTab = 'cycles' | 'commissions' | 'ranks' | 'admin';
 type LedgerFilter = '56D' | 'ALL';
 
 const CYCLE_ORDER: InvestmentCycleDays[] = [56, 28, 14, 7];
@@ -137,13 +137,8 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
   fixedInvestments = [],
   adminConfig = DEFAULT_PREVIEW_ADMIN,
   networkStats = DEFAULT_PREVIEW_NETWORK,
-  referralTree = null,
-  referralTreeLoading = false,
-  referralTreeError = null,
-  onRefreshReferralTree,
   onInvest,
   onSettle,
-  onClaimRank,
   onUpdateAdmin,
   onRequireAuth,
   onNavigate,
@@ -152,19 +147,14 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
   const isSuperAdminUser = Boolean(
     user && (user.role === 'SUPER_ADMIN' || user.tradeEngineUid === 'TE-ADMIN-0001')
   );
-  const [activeTab, setActiveTab] = useState<PlanTab>('cycles');
   const [selectedCycle, setSelectedCycle] = useState<InvestmentCycleDays>(56);
   const [investAmount, setInvestAmount] = useState('100');
+  const [investConfirmOpen, setInvestConfirmOpen] = useState(false);
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>('ALL');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [syncingPlan, setSyncingPlan] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-
-  // Interactive ROI-on-ROI simulator state
-  const [simDownlineInvestment, setSimDownlineInvestment] = useState('1000');
-  const [simCycleDays, setSimCycleDays] = useState<InvestmentCycleDays>(56);
 
   // Admin form local draft
   const [adminDraft, setAdminDraft] = useState<BusinessPlanAdminConfig>(adminConfig);
@@ -183,11 +173,6 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
     setNetworkDraft(networkStats);
   }, [networkStats]);
 
-  const cycleUnlock = useMemo(
-    () => getCycleUnlockStatus(fixedInvestments),
-    [fixedInvestments]
-  );
-
   useEffect(() => {
     if (!isPreview && !isCycleUnlockedForUser(selectedCycle, fixedInvestments)) {
       setSelectedCycle(56);
@@ -197,9 +182,6 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
   const usdtFree = wallets.find((w) => w.asset === 'USDT')?.free ?? 0;
 
   const kycPayoutWallet = kyc?.bep20WalletAddress || '';
-  const kycPayoutLabel = kyc?.bep20WalletAddress
-    ? 'Verified KYC BP20 (BEP20) Wallet'
-    : 'Trade Engine Spot USDT Initiator Wallet (Set BP20 Wallet in KYC)';
 
   const initiatorWalletAddress =
     kycPayoutWallet ||
@@ -231,51 +213,6 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
 
   const userReferralUid = user?.tradeEngineUid || '';
 
-  const effectiveDirectRefs = Math.max(
-    networkStats.directReferrals || 0,
-    referralTree?.directReferralsCount || 0
-  );
-  const effectiveStrongLegUsdt = Math.max(
-    networkStats.strongLegVolumeUsdt || 0,
-    referralTree?.strongLegVolumeUsdt || 0
-  );
-  const effectiveWeakerLegUsdt = Math.max(
-    networkStats.weakerLegVolumeUsdt || 0,
-    referralTree?.weakerLegVolumeUsdt || 0
-  );
-
-  const unlockedLevels = computeUnlockedLevels(
-    effectiveDirectRefs,
-    networkStats.selfInvestmentUsdt
-  );
-
-  const freshVolumes = computeFreshRankLegVolumes({
-    strongLegVolumeUsdt: effectiveStrongLegUsdt,
-    weakerLegVolumeUsdt: effectiveWeakerLegUsdt,
-    rankConsumedVolumeUsdt: networkStats.rankConsumedVolumeUsdt,
-    claimedRankIds: networkStats.claimedRankIds,
-  });
-
-  const downlineByLevel = useMemo(() => {
-    const map = new Map<number, NonNullable<MemberReferralTreeSnapshot['nodes']>>();
-    for (let lvl = 1; lvl <= 12; lvl += 1) map.set(lvl, []);
-    if (!referralTree) return map;
-    for (const node of referralTree.nodes) {
-      if (node.level >= 1 && node.level <= 12 && node.uid !== userReferralUid) {
-        map.get(node.level)?.push(node);
-      }
-    }
-    return map;
-  }, [referralTree, userReferralUid]);
-
-  const simCyclePlan =
-    FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === simCycleDays) || FIXED_INVESTMENT_PLANS[0];
-  const simPartnerPrincipal = Number.parseFloat(simDownlineInvestment) || 0;
-  const simPartnerRoiUsdt =
-    (simPartnerPrincipal * (simCyclePlan.roiPct + simCyclePlan.bonusPct)) / 100;
-
-  const totalInvestedPrincipal = fixedInvestments.reduce((sum, i) => sum + i.principalUsdt, 0);
-  const activePositionsCount = fixedInvestments.filter((i) => i.status === 'ACTIVE').length;
   const hasActiveYieldPlan = useMemo(
     () => hasActiveSmartYieldPlan(fixedInvestments),
     [fixedInvestments]
@@ -310,31 +247,6 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
     setInvestAmount(maxVal > 0 ? String(maxVal) : String(minRequiredUsdt));
   };
 
-  const handleSyncAndRefreshPlan = async () => {
-    if (isPreview) {
-      onRequireAuth?.();
-      return;
-    }
-    if (!onUpdateAdmin) return;
-    setSyncingPlan(true);
-    setFeedback(null);
-    try {
-      await onUpdateAdmin({});
-      onRefreshReferralTree?.();
-      setFeedback({
-        type: 'ok',
-        text: 'Trade Engine Fixed Yield Rank Plan synced with live network & Smart Yield Returns metrics.',
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to update business plan.',
-      });
-    } finally {
-      setSyncingPlan(false);
-    }
-  };
-
   const handleInvestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isPreview) {
@@ -351,6 +263,13 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
       });
       return;
     }
+    if (!Number.isFinite(amountNum) || amountNum < 10) {
+      setFeedback({
+        type: 'err',
+        text: 'Minimum AI BOT investment amount is 10.00 USDT.',
+      });
+      return;
+    }
     if (highestPreviousPrincipal > 0 && amountNum < minRequiredUsdt) {
       setFeedback({
         type: 'err',
@@ -358,27 +277,34 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
       });
       return;
     }
+    setFeedback(null);
+    setInvestConfirmOpen(true);
+  };
+
+  const handleConfirmInvestToAiBot = async () => {
     if (!onInvest) return;
     setFeedback(null);
     setSubmitting(true);
     try {
       const res = await onInvest(selectedCycle, amountNum, 'USDT');
+      setInvestConfirmOpen(false);
       const releasedUsdt = res && typeof res === 'object' ? Number(res.releasedPendingCommissionsUsdt || 0) : 0;
       const releasedCount = res && typeof res === 'object' ? Number(res.releasedPendingCommissionsCount || 0) : 0;
       setFeedback({
         type: 'ok',
         text:
           releasedUsdt > 0
-            ? `Smart Yield Returns locked ${amountNum.toFixed(2)} USDT in the ${selectedCycle}-Day Cycle (+${effectiveRoiPct}%). Your ID is now ACTIVE and +${releasedUsdt.toFixed(2)} USDT (${releasedCount} pending team commissions) has been automatically released to your USDT wallet!`
-            : `Smart Yield Returns locked ${amountNum.toFixed(2)} USDT in the ${selectedCycle}-Day Cycle (+${effectiveRoiPct}%). Maturity payout will auto-return to ${initiatorWalletAddress.slice(0, 14)}...`,
+            ? `AI BOT locked ${amountNum.toFixed(2)} USDT in the ${selectedCycle}-Day Cycle (+${effectiveRoiPct}%). Your ID is now ACTIVE and +${releasedUsdt.toFixed(2)} USDT (${releasedCount} pending team commissions) has been automatically released to your USDT wallet!`
+            : `AI BOT locked ${amountNum.toFixed(2)} USDT in the ${selectedCycle}-Day Cycle (+${effectiveRoiPct}%). Maturity payout will auto-return to ${initiatorWalletAddress.slice(0, 14)}...`,
       });
     } catch (err) {
+      setInvestConfirmOpen(false);
       setFeedback({
         type: 'err',
         text:
           err instanceof Error
             ? err.message
-            : 'Failed to initiate Smart Yield Returns cycle position.',
+            : 'Failed to initiate AI BOT Smart Yield Returns cycle position.',
       });
     } finally {
       setSubmitting(false);
@@ -399,30 +325,6 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
       setFeedback({
         type: 'err',
         text: err instanceof Error ? err.message : 'Smart Yield Returns settlement failed.',
-      });
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleClaimRank = async (rankId: string, rankName: string) => {
-    if (isPreview) {
-      onRequireAuth?.();
-      return;
-    }
-    if (!onClaimRank) return;
-    setBusyId(rankId);
-    setFeedback(null);
-    try {
-      await onClaimRank(rankId);
-      setFeedback({
-        type: 'ok',
-        text: `${rankName} instant reward credited to your USDT wallet.`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to claim rank reward.',
       });
     } finally {
       setBusyId(null);
@@ -518,14 +420,41 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
           </div>
 
           {!isPreview && !hasActiveYieldPlan && (
-            <div className="rounded-xl bg-[#F0B90B]/10 border border-[#F0B90B]/35 p-3 text-xs space-y-1">
-              <div className="font-bold text-[#F0B90B]">
-                ID Status: Inactive — Reinvest to Activate Team ROI, Rank Income &amp; Withdrawals
+            <div className="rounded-lg sm:rounded-xl bg-[#F0B90B]/10 border border-[#F0B90B]/35 px-2.5 py-1.5 sm:p-3 space-y-0.5 sm:space-y-1">
+              <div className="text-[11px] sm:text-xs font-bold text-[#F0B90B] leading-tight">
+                <span className="sm:hidden">ID Inactive — Reinvest to Activate</span>
+                <span className="hidden sm:inline">
+                  ID Status: Inactive — Reinvest to Activate Team ROI, Rank Income &amp; Withdrawals
+                </span>
               </div>
-              <p className="text-[11px] text-[#EAECEF]/90 leading-relaxed">
-                {pendingCommUsdt > 0
-                  ? `You have +${pendingCommUsdt.toFixed(2)} USDT in pending team commissions held on your ID. Invest at least ${minRequiredUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDT below to become active and automatically release all pending commissions.`
-                  : `Start or renew a Smart Yield Returns plan (minimum ${minRequiredUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDT) to activate your ID for team commissions, rank income, and withdrawals.`}
+              <p className="text-[10px] sm:text-[11px] text-[#EAECEF]/90 leading-tight sm:leading-relaxed">
+                {pendingCommUsdt > 0 ? (
+                  <>
+                    <span className="sm:hidden">
+                      +{pendingCommUsdt.toFixed(2)} USDT pending. Invest ≥{' '}
+                      {minRequiredUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDT to
+                      release &amp; activate.
+                    </span>
+                    <span className="hidden sm:inline">
+                      You have +{pendingCommUsdt.toFixed(2)} USDT in pending team commissions held on
+                      your ID. Invest at least{' '}
+                      {minRequiredUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDT
+                      below to become active and automatically release all pending commissions.
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="sm:hidden">
+                      Invest min {minRequiredUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })}{' '}
+                      USDT for Team ROI, Rank Income &amp; withdrawals.
+                    </span>
+                    <span className="hidden sm:inline">
+                      Start or renew a Smart Yield Returns plan (minimum{' '}
+                      {minRequiredUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDT)
+                      to activate your ID for team commissions, rank income, and withdrawals.
+                    </span>
+                  </>
+                )}
               </p>
             </div>
           )}
@@ -632,29 +561,6 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                 );
               })}
             </div>
-            <div className="mt-2 px-3 py-2 rounded-lg bg-[#0B0E11]/80 border border-[#2B3139] text-[11px] text-[#848E9C] flex flex-wrap items-center justify-between gap-2">
-              <span>
-                Progression: <strong className="text-[#0ECB81]">56D &amp; 28D Open</strong> →{' '}
-                <strong className={cycleUnlock.unlocked14 && !isPreview ? 'text-[#0ECB81]' : 'text-[#F0B90B]'}>
-                  14D {cycleUnlock.unlocked14 && !isPreview ? 'Unlocked' : '(After 56D/28D)'}
-                </strong>{' '}
-                →{' '}
-                <strong className={cycleUnlock.unlocked7 && !isPreview ? 'text-[#0ECB81]' : 'text-[#F0B90B]'}>
-                  7D {cycleUnlock.unlocked7 && !isPreview ? 'Unlocked' : '(After 14D)'}
-                </strong>
-              </span>
-            </div>
-          </div>
-
-          {/* Settlement Token (USDT BEP20 Only) */}
-          <div className="p-3.5 rounded-xl bg-[#0B0E11]/70 border border-[#2B3139] flex items-center justify-between">
-            <div>
-              <div className="text-xs font-semibold text-[#EAECEF]">Settlement Token &amp; Mode</div>
-              <div className="text-[11px] text-[#848E9C]">BNB Smart Chain (BEP20 Only)</div>
-            </div>
-            <span className="px-4 py-1.5 rounded-full border border-[#0ECB81] bg-[#0ECB81]/15 text-xs font-mono font-bold text-[#0ECB81]">
-              USDT · BEP20
-            </span>
           </div>
 
           {/* Selected Cycle Return Summary Line */}
@@ -678,7 +584,7 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
             </div>
           </div>
 
-          {/* Primary CTA: Invest */}
+          {/* Primary CTA: Invest to AI BOT */}
           <button
             type="submit"
             disabled={
@@ -686,60 +592,165 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
               (!isPreview && !isCycleUnlockedForUser(selectedCycle, fixedInvestments)) ||
               isBelowReinvestmentFloor
             }
-            className="w-full h-12 rounded-full bg-gradient-to-r from-[#0ECB81] via-[#34D399] to-[#A7F3D0] hover:brightness-105 disabled:opacity-50 text-[#0B0E11] font-extrabold text-base tracking-tight transition-all shadow-lg shadow-[#0ECB81]/15 cursor-pointer"
+            className="w-full h-12 rounded-full bg-gradient-to-r from-[#0ECB81] via-[#34D399] to-[#A7F3D0] hover:brightness-105 disabled:opacity-50 text-[#0B0E11] font-extrabold text-base tracking-tight transition-all shadow-lg shadow-[#0ECB81]/15 cursor-pointer inline-flex items-center justify-center gap-2"
           >
-            {submitting
-              ? 'Investing...'
-              : isBelowReinvestmentFloor
-              ? `Minimum ${minRequiredUsdt.toLocaleString()} USDT Required`
-              : !isPreview && !hasActiveYieldPlan && pendingCommUsdt > 0
-              ? `Reinvest & Release +${pendingCommUsdt.toFixed(2)} USDT Pending`
-              : 'Invest'}
+            <Bot className="w-5 h-5" />
+            <span>
+              {submitting
+                ? 'Investing to AI BOT...'
+                : isBelowReinvestmentFloor
+                ? `Minimum ${minRequiredUsdt.toLocaleString()} USDT Required`
+                : !isPreview && !hasActiveYieldPlan && pendingCommUsdt > 0
+                ? `Invest to AI BOT (+${pendingCommUsdt.toFixed(2)} USDT Pending Release)`
+                : 'Invest to AI BOT'}
+            </span>
           </button>
-
-          <div className="p-3 rounded-xl bg-[#0B0E11] border border-[#2B3139] text-[11px] space-y-1">
-            <div className="text-[#848E9C] flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5">
-                <Wallet className="w-3.5 h-3.5 text-[#0ECB81]" />
-                <span>Auto-Return Target: <strong className="text-[#EAECEF]">{kycPayoutLabel}</strong></span>
-              </span>
-              {!isPreview && !kycPayoutWallet && onNavigate && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('kyc')}
-                  className="text-[#F0B90B] hover:underline font-semibold cursor-pointer"
-                >
-                  Set in KYC →
-                </button>
-              )}
-            </div>
-            <div className="font-mono text-[#EAECEF] break-all">{initiatorWalletAddress}</div>
-          </div>
         </form>
       </section>
 
-      {/* EXPANDED FULL-WIDTH SMART YIELD RETURNS AUTO-RETURN LEDGER & 56-DAY CYCLE REPORT */}
-      <section className="bg-[#181A20] border border-[#2B3139] rounded-2xl overflow-hidden">
-        <div className="px-6 py-5 border-b border-[#2B3139] flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-5 h-5 text-[#0ECB81]" />
-              <h2 className="text-lg sm:text-xl font-extrabold text-[#EAECEF]">
-                Smart Yield Returns Auto-Return Ledger — Continuous Lifetime Contract History
-              </h2>
+      {/* CONFIRMATION POP-UP SMALL TABLE FOR INVEST TO AI BOT */}
+      {investConfirmOpen && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => !submitting && setInvestConfirmOpen(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Invest to AI BOT"
+        >
+          <div
+            className="w-full max-w-md bg-[#181A20] border border-[#2B3139] rounded-2xl shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 bg-[#0B0E11] border-b border-[#2B3139] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-[#0ECB81]/15 border border-[#0ECB81]/40 flex items-center justify-center">
+                  <Bot className="w-4 h-4 text-[#0ECB81]" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-extrabold text-[#EAECEF]">
+                    Confirm Invest to AI BOT
+                  </h3>
+                  <p className="text-[11px] text-[#848E9C]">
+                    Review your AI BOT Wealth Plan summary before confirming
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setInvestConfirmOpen(false)}
+                className="w-7 h-7 rounded-lg bg-[#181A20] border border-[#2B3139] text-[#848E9C] hover:text-[#EAECEF] flex items-center justify-center cursor-pointer"
+                aria-label="Close confirmation"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <p className="text-xs sm:text-sm text-[#848E9C]">
-              Live return run countdown showing exact Maturity Date, Days, Hours, Minutes, and Seconds. Only individual package timelines expire — your Trade Engine UID, referral lineage, and complete investment history remain permanent and continuous so you can invest in any next duration (56D, 28D, 14D, or 7D).
-            </p>
+
+            <div className="p-4 sm:p-5 space-y-4">
+              <div className="rounded-xl border border-[#2B3139] overflow-hidden bg-[#0B0E11]">
+                <table className="w-full text-xs">
+                  <tbody className="divide-y divide-[#2B3139]">
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">AI BOT Cycle Plan</td>
+                      <td className="px-3.5 py-2.5 text-right font-bold text-[#EAECEF]">
+                        {formatCycleDurationLabel(selectedCycle, 'full')}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Asset Token</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-[#0ECB81]">
+                        USDT (BEP20)
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Investment Amount</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-extrabold text-[#F0B90B]">
+                        {amountNum.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Fixed ROI Yield</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-bold text-[#0ECB81]">
+                        +{effectiveRoiPct}% (+{estGrossProfit.toFixed(2)} USDT)
+                      </td>
+                    </tr>
+                    {adminConfig.adminDeductionEnabled && (
+                      <tr>
+                        <td className="px-3.5 py-2.5 text-[#848E9C]">Admin Fee ({deductionPct}%)</td>
+                        <td className="px-3.5 py-2.5 text-right font-mono text-[#EAECEF]">
+                          -{estAdminFee.toFixed(2)} USDT
+                        </td>
+                      </tr>
+                    )}
+                    <tr className="bg-[#0ECB81]/10">
+                      <td className="px-3.5 py-2.5 font-bold text-[#EAECEF]">Net Auto-Return</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono font-extrabold text-[#0ECB81] text-sm">
+                        {estNetReturn.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Maturity Date</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-[#EAECEF]">
+                        {maturityDateLabel}
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="px-3.5 py-2.5 text-[#848E9C]">Auto-Payout Wallet</td>
+                      <td className="px-3.5 py-2.5 text-right font-mono text-[11px] text-[#EAECEF] truncate max-w-[180px]">
+                        {initiatorWalletAddress}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              {!hasActiveYieldPlan && pendingCommUsdt > 0 && (
+                <div className="p-2.5 rounded-lg bg-[#0ECB81]/10 border border-[#0ECB81]/30 text-[11px] text-[#0ECB81]">
+                  Confirming will also release <strong>+{pendingCommUsdt.toFixed(2)} USDT</strong> in pending team commissions immediately.
+                </div>
+              )}
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => setInvestConfirmOpen(false)}
+                  className="flex-1 h-10 rounded-xl bg-[#0B0E11] border border-[#2B3139] hover:border-[#848E9C] text-xs font-bold text-[#EAECEF] cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={handleConfirmInvestToAiBot}
+                  className="flex-[1.6] h-10 rounded-xl bg-[#0ECB81] hover:bg-[#34D399] text-[#0B0E11] font-extrabold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shadow-lg shadow-[#0ECB81]/20"
+                >
+                  <Bot className="w-4 h-4" />
+                  <span>{submitting ? 'Processing...' : 'Confirm Invest to AI BOT'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SMART YIELD RETURNS HISTORY (ORIGINAL DARK THEME) */}
+      <section className="bg-[#181A20] border border-[#2B3139] rounded-2xl overflow-hidden shadow-xl">
+        <div className="px-6 py-5 border-b border-[#2B3139] flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 text-[#F0B90B]" />
+            <h2 className="text-lg sm:text-xl font-extrabold text-[#EAECEF]">
+              Smart Yield Returns History
+            </h2>
           </div>
 
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={() => setLedgerFilter('56D')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors ${
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
                 ledgerFilter === '56D'
-                  ? 'bg-[#F0B90B] text-[#0B0E11]'
+                  ? 'bg-[#F0B90B] text-[#0B0E11] shadow-sm'
                   : 'bg-[#0B0E11] border border-[#2B3139] text-[#848E9C] hover:text-[#EAECEF]'
               }`}
             >
@@ -748,9 +759,9 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
             <button
               type="button"
               onClick={() => setLedgerFilter('ALL')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors ${
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
                 ledgerFilter === 'ALL'
-                  ? 'bg-[#F0B90B] text-[#0B0E11]'
+                  ? 'bg-[#F0B90B] text-[#0B0E11] shadow-sm'
                   : 'bg-[#0B0E11] border border-[#2B3139] text-[#848E9C] hover:text-[#EAECEF]'
               }`}
             >
@@ -764,25 +775,25 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
             <div>
               {isPreview
                 ? 'Sign in or register to view live 56-Day Smart Yield Returns countdowns (Date, Days, Hours, Minutes, Seconds) and deposit ledger entries.'
-                : 'No Smart Yield Returns deposits recorded yet. Use the Trade Engine Yield Plan panel above to deposit USDT.'}
+                : 'No Smart Yield Returns deposits recorded yet. Use the Trade Engine Yield Plan panel above to invest to AI BOT.'}
             </div>
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs sm:text-sm">
-              <thead className="bg-[#0B0E11]/70 text-[#848E9C] border-b border-[#2B3139] text-xs">
+              <thead className="bg-[#0B0E11]/60 text-[#848E9C] border-b border-[#2B3139] text-xs">
                 <tr>
-                  <th className="text-left px-5 py-4 font-medium">Ledger ID & Wallet</th>
-                  <th className="text-left px-4 py-4 font-medium">User & Referral UID</th>
-                  <th className="text-center px-3 py-4 font-medium">Cycle Plan</th>
-                  <th className="text-right px-4 py-4 font-medium">Deposited USDT</th>
-                  <th className="text-right px-4 py-4 font-medium">Net Auto-Return</th>
-                  <th className="text-left px-4 py-4 font-medium">Deposit Date & Maturity Date</th>
-                  <th className="text-left px-4 py-4 font-medium">Live Return Run Countdown</th>
-                  <th className="text-right px-5 py-4 font-medium">Settlement</th>
+                  <th className="text-left px-5 py-4 font-bold">Ledger ID &amp; Wallet</th>
+                  <th className="text-left px-4 py-4 font-bold">User &amp; Referral UID</th>
+                  <th className="text-center px-3 py-4 font-bold">Cycle Plan</th>
+                  <th className="text-right px-4 py-4 font-bold">Deposited USDT</th>
+                  <th className="text-right px-4 py-4 font-bold">Net Auto-Return</th>
+                  <th className="text-left px-4 py-4 font-bold">Deposit Date &amp; Maturity Date</th>
+                  <th className="text-left px-4 py-4 font-bold">Live Return Run Countdown</th>
+                  <th className="text-right px-5 py-4 font-bold">Settlement</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#2B3139]/70 font-mono tabular-nums">
+              <tbody className="divide-y divide-[#2B3139]/60 font-mono tabular-nums">
                 {(ledgerFilter === '56D'
                   ? fixedInvestments.filter((f) => f.cycleDays === 56)
                   : fixedInvestments
@@ -790,9 +801,16 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                   const isSettled = ord.status === 'SETTLED';
                   const cd = formatCountdown(ord.maturesAt, nowMs);
                   return (
-                    <tr key={ord.id} className="hover:bg-[#2B3139]/25">
+                    <tr
+                      key={ord.id}
+                      className={
+                        isSettled
+                          ? 'opacity-80 hover:bg-[#2B3139]/20'
+                          : 'hover:bg-[#2B3139]/25'
+                      }
+                    >
                       <td className="px-5 py-4">
-                        <div className="font-bold text-[#F0B90B]">{ord.contractNumber}</div>
+                        <div className="font-extrabold text-[#EAECEF]">{ord.contractNumber}</div>
                         <div className="text-[11px] text-[#848E9C] truncate max-w-[175px]">
                           {ord.initiatorWalletAddress}
                         </div>
@@ -801,14 +819,14 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                         <div className="font-bold text-[#EAECEF]">
                           {user?.fullName || 'Trade Engine User'}
                         </div>
-                        <div className="text-xs font-mono text-[#0ECB81]">
+                        <div className="text-xs font-mono font-bold text-[#F0B90B]">
                           UID: {userReferralUid}
                         </div>
                       </td>
                       <td className="px-3 py-4 text-center font-bold text-[#EAECEF]">
                         {formatCycleDurationLabel(ord.cycleDays, 'full')} (+{ord.roiPct}%)
                       </td>
-                      <td className="px-4 py-4 text-right font-semibold text-[#EAECEF]">
+                      <td className="px-4 py-4 text-right font-bold text-[#EAECEF]">
                         {ord.principalUsdt.toLocaleString(undefined, { minimumFractionDigits: 2 })} USDT
                       </td>
                       <td className="px-4 py-4 text-right font-extrabold text-[#0ECB81]">
@@ -818,7 +836,7 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                         <div className="text-[#848E9C]">
                           Deposit: {formatDateTime(ord.startedAt)}
                         </div>
-                        <div className="text-[#EAECEF] font-semibold mt-0.5">
+                        <div className="text-[#EAECEF] font-bold mt-0.5">
                           Maturity: {formatDateTime(ord.maturesAt)}
                         </div>
                       </td>
@@ -832,7 +850,7 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                             <div className="text-sm sm:text-base font-extrabold text-[#F0B90B] tracking-tight">
                               {cd.days}d : {cd.hours}h : {cd.minutes}m : {cd.seconds}s
                             </div>
-                            <div className="text-[11px] text-[#848E9C] flex items-center gap-1">
+                            <div className="text-[11px] text-[#848E9C] flex items-center gap-1 font-semibold">
                               <Clock className="w-3 h-3 text-[#0ECB81]" />
                               <span>
                                 {cd.matured ? 'Cycle Matured — Auto-Return Ready' : `Ends ${formatDateTime(ord.maturesAt)}`}
@@ -851,7 +869,7 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                             type="button"
                             disabled={busyId === ord.id}
                             onClick={() => handleSettleOrder(ord.id, false)}
-                            className="px-3.5 py-2 rounded-lg bg-[#0ECB81] hover:bg-[#0ECB81]/90 text-[#0B0E11] text-xs font-bold whitespace-nowrap transition-colors"
+                            className="px-3.5 py-2 rounded-lg bg-[#0ECB81] hover:bg-[#34D399] text-[#0B0E11] text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
                           >
                             {busyId === ord.id ? 'Returning...' : 'Settle Matured Return'}
                           </button>
@@ -860,12 +878,12 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
                             type="button"
                             disabled={busyId === ord.id}
                             onClick={() => handleSettleOrder(ord.id, true)}
-                            className="px-3.5 py-2 rounded-lg bg-[#F0B90B]/15 hover:bg-[#F0B90B]/25 text-[#F0B90B] text-xs font-bold whitespace-nowrap transition-colors"
+                            className="px-3.5 py-2 rounded-lg bg-[#2B3139] hover:bg-[#363C45] border border-[#F0B90B]/40 text-[#F0B90B] text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
                           >
                             {busyId === ord.id ? 'Returning...' : 'Admin Force Return'}
                           </button>
                         ) : (
-                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#848E9C]">
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-[#848E9C]">
                             <Lock className="w-3.5 h-3.5" /> Auto-Return Locked
                           </span>
                         )}
@@ -879,546 +897,15 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
         )}
       </section>
 
-      {/* Header Banner */}
-      <section className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-        <div className="space-y-2 max-w-3xl">
-          <div className="flex flex-wrap items-center gap-2 text-xs text-[#F0B90B] font-semibold">
-            <span>Trade Engine Fixed Yield & Network Blueprint</span>
-            <span className="text-[#474D57]">·</span>
-            <span className="text-[#848E9C] font-normal">
-              Smart Yield Returns Auto-Return · 12-Level ROI-on-ROI · 10 Achievement Ranks
-            </span>
-          </div>
-          <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#EAECEF] text-balance">
-            Fixed Yield Rank Plan & Smart Yield Returns
-          </h2>
-          <p className="text-sm text-[#848E9C] leading-relaxed">
-            Commit a minimum of 10 USDT across 56-day (54%), 28-day (24%), 14-day (10%), or 7-day (4%) Smart Yield Returns cycles. Principal and fixed returns automatically route back to the initiator’s USDT wallet address upon expiry.
-          </p>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono tabular-nums text-[#848E9C] pt-1">
-            <span>
-              Admin Deduction:{' '}
-              <strong className="text-[#EAECEF]">
-                {adminConfig.adminDeductionEnabled ? `${adminConfig.adminDeductionPct}% Active` : 'Disabled (0%)'}
-              </strong>
-            </span>
-            <span>·</span>
-            <span>
-              Leg Matching:{' '}
-              <strong className="text-[#EAECEF]">
-                {adminConfig.equalOrHigherMatching ? 'Equal or Higher' : 'Strictly Greater'}
-              </strong>
-            </span>
-            <span>·</span>
-            <span>
-              Updated: <strong className="text-[#EAECEF]">{formatDateTime(adminConfig.planUpdatedAt)}</strong>
-            </span>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          {!isPreview && (
-            <div className="bg-[#0B0E11] border border-[#2B3139] rounded-xl px-4 py-2.5 text-right font-mono tabular-nums">
-              <div className="text-[11px] text-[#848E9C]">Available USDT Balance</div>
-              <div className="text-base font-bold text-[#0ECB81]">{usdtFree.toFixed(2)} USDT</div>
-            </div>
-          )}
-          <button
-            type="button"
-            disabled={syncingPlan}
-            onClick={handleSyncAndRefreshPlan}
-            className="h-11 px-5 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-xs sm:text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`w-4 h-4 ${syncingPlan ? 'animate-spin' : ''}`} />
-            <span>{isPreview ? 'Activate Fixed Yield Plan' : syncingPlan ? 'Updating Plan...' : 'Update Business Plan'}</span>
-          </button>
-        </div>
-      </section>
-
-      {/* Summary KPI Strip */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
-          <div className="text-xs text-[#848E9C]">Fixed Return Range</div>
-          <div className="text-xl font-bold font-mono tabular-nums text-[#0ECB81] mt-1">
-            4% – 54% ROI
-          </div>
-          <div className="text-[11px] text-[#848E9C] mt-1">56D · 28D · 14D · 7D cycles · Min 10 USDT</div>
-        </div>
-        <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
-          <div className="text-xs text-[#848E9C]">Unlocked ROI-on-ROI Levels</div>
-          <div className="text-xl font-bold font-mono tabular-nums text-[#F0B90B] mt-1">
-            {isPreview ? 'Up to 12 Levels' : `${unlockedLevels} / 12 Open`}
-          </div>
-          <div className="text-[11px] text-[#848E9C] mt-1 font-mono tabular-nums">
-            {effectiveDirectRefs} Direct Refs · {networkStats.selfInvestmentUsdt.toFixed(0)} USDT Vol
-          </div>
-        </div>
-        <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
-          <div className="text-xs text-[#848E9C]">Active Smart Yield Returns</div>
-          <div className="text-xl font-bold font-mono tabular-nums text-[#EAECEF] mt-1">
-            {isPreview ? 'Auto-Settled' : `${activePositionsCount} Active`}
-          </div>
-          <div className="text-[11px] text-[#848E9C] mt-1 font-mono tabular-nums">
-            {totalInvestedPrincipal.toFixed(2)} USDT Total Committed
-          </div>
-        </div>
-        <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4 flex flex-col justify-between gap-2">
-          <div>
-            <div className="text-xs text-[#848E9C]">Rank Leg Matching (Strong / Weak)</div>
-            <div className="text-xl font-bold font-mono tabular-nums text-[#EAECEF] mt-1">
-              ${effectiveStrongLegUsdt.toLocaleString()} / ${effectiveWeakerLegUsdt.toLocaleString()}
+      {/* SUPER ADMIN OPTIONS (ONLY FOR SUPER ADMIN) */}
+      {!isPreview && isSuperAdminUser && (
+        <div className="space-y-4">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 border-b border-[#2B3139]">
+            <div className="px-4 py-2.5 rounded-t-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 border-b-2 border-[#F0B90B] text-[#F0B90B] bg-[#181A20]">
+              <Settings2 className="w-4 h-4" />
+              <span>Admin Options &amp; Deduction</span>
             </div>
           </div>
-          <div className="text-[11px] text-[#848E9C]">
-            Min {adminConfig.minSelfInvestmentForRankUsdt} USDT self investment
-          </div>
-        </div>
-      </section>
-
-      {/* Segmented Workspace Tabs */}
-      <nav className="flex items-center gap-2 overflow-x-auto pb-1 border-b border-[#2B3139]">
-        {[
-          { id: 'cycles' as PlanTab, label: 'Fixed Return Cycles (56D · 28D · 14D · 7D)', icon: TrendingUp },
-          { id: 'commissions' as PlanTab, label: '12-Level Commission (ROI on ROI)', icon: Users },
-          { id: 'ranks' as PlanTab, label: 'Rank Rewards (Silver – Elite Supreme)', icon: Crown },
-          ...(!isPreview && isSuperAdminUser
-            ? [{ id: 'admin' as PlanTab, label: 'Admin Options & Deduction', icon: Settings2 }]
-            : []),
-        ].map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`px-4 py-2.5 rounded-t-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                active
-                  ? 'border-[#F0B90B] text-[#F0B90B] bg-[#181A20]'
-                  : 'border-transparent text-[#848E9C] hover:text-[#EAECEF]'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* TAB 1: FIXED RETURN CYCLES OVERVIEW CARDS */}
-      {activeTab === 'cycles' && (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-          {FIXED_INVESTMENT_PLANS.map((plan) => {
-            const selected = selectedCycle === plan.cycleDays;
-            const unlocked = isPreview
-              ? plan.cycleDays === 56 || plan.cycleDays === 28
-              : isCycleUnlockedForUser(plan.cycleDays, fixedInvestments);
-            return (
-              <button
-                key={plan.cycleDays}
-                type="button"
-                disabled={!unlocked}
-                onClick={() => unlocked && setSelectedCycle(plan.cycleDays)}
-                className={`text-left bg-[#181A20] border rounded-2xl p-5 flex flex-col justify-between gap-4 transition-colors ${
-                  !unlocked
-                    ? 'border-[#2B3139] opacity-60 cursor-not-allowed'
-                    : selected
-                    ? 'border-[#0ECB81] bg-[#181A20] cursor-pointer'
-                    : 'border-[#2B3139] hover:border-[#474D57] cursor-pointer'
-                }`}
-              >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#F0B90B] inline-flex items-center gap-1">
-                      {!unlocked && <Lock className="w-3.5 h-3.5" />}
-                      {formatCycleDurationLabel(plan.cycleDays, 'full')} Cycle
-                    </span>
-                    <span className="text-xs font-mono text-[#848E9C]">
-                      Min {plan.minInvestmentUsdt} USDT
-                    </span>
-                  </div>
-
-                  <div>
-                    <div className="text-3xl font-extrabold font-mono tabular-nums text-[#0ECB81]">
-                      +{plan.roiPct + plan.bonusPct}%
-                    </div>
-                    <div className="text-xs text-[#848E9C] mt-0.5 font-mono tabular-nums">
-                      Total Return: {plan.totalReturnPct}% ({plan.exampleInvestmentUsdt} → {plan.exampleReturnUsdt} USDT)
-                    </div>
-                  </div>
-
-                  <h3 className="text-base font-bold text-[#EAECEF]">{plan.title}</h3>
-                  <p className="text-xs text-[#848E9C] leading-relaxed">{plan.summary}</p>
-                </div>
-
-                <div className="pt-3 border-t border-[#2B3139] space-y-1.5 w-full">
-                  <div className="text-[11px] font-mono text-[#EAECEF]">{plan.exampleText}</div>
-                  <div className={`text-[11px] font-semibold flex items-center justify-between ${unlocked ? 'text-[#0ECB81]' : 'text-[#F0B90B]'}`}>
-                    <span>
-                      {!unlocked
-                        ? plan.cycleDays === 14
-                          ? 'Complete 56D or 28D Cycle to Unlock'
-                          : 'Complete 14D Cycle to Unlock'
-                        : selected
-                        ? 'Selected in Trade Engine Yield Plan'
-                        : 'Select in Trade Engine Yield Plan'}
-                    </span>
-                    {unlocked ? <ArrowUpRight className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* TAB 2: 12-LEVEL COMMISSION (INSTANT ROI ON ROI) */}
-      {activeTab === 'commissions' && (
-        <div className="space-y-6">
-          {/* Instant Tier Overview */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {LEVEL_UNLOCK_MILESTONES.map((m) => (
-              <div
-                key={m.tier}
-                className="bg-[#181A20] border border-[#0ECB81]/50 rounded-2xl p-5 space-y-2"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-[#F0B90B]">{m.tier}</span>
-                  <span className="text-xs font-semibold text-[#0ECB81] inline-flex items-center gap-1">
-                    <Unlock className="w-3.5 h-3.5" /> Instant Active
-                  </span>
-                </div>
-                <div className="text-lg font-extrabold font-mono tabular-nums text-[#EAECEF]">
-                  Credited Immediately on Deposit
-                </div>
-                <p className="text-xs text-[#848E9C] leading-relaxed">{m.description}</p>
-              </div>
-            ))}
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* 12-Level Schedule Table */}
-            <div className="lg:col-span-8 bg-[#181A20] border border-[#2B3139] rounded-2xl overflow-hidden">
-              <div className="px-5 py-4 border-b border-[#2B3139] flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-base font-bold text-[#EAECEF]">
-                    Instant 12-Level Sharing Rewards (ROI on ROI)
-                  </h3>
-                  <p className="text-xs text-[#848E9C]">
-                    {isPreview
-                      ? 'Every partner referral investment immediately distributes 12-level ROI-on-ROI rewards across 56D, 28D, 14D, and 7D timeframes.'
-                      : `Showing Your ID (${userReferralUid}) and downline Member IDs across Levels 1–12. Rewards credit INSTANTLY upon deposit.`}
-                  </p>
-                </div>
-                <span className="text-xs font-mono font-bold text-[#F0B90B]">
-                  50% Total Instant 12-Level Distribution
-                </span>
-              </div>
-
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-[#0B0E11]/50 text-[#848E9C] border-b border-[#2B3139]">
-                    <tr>
-                      <th className="text-left px-5 py-3 font-medium">Level</th>
-                      <th className="text-right px-4 py-3 font-medium">ROI-on-ROI Share</th>
-                      <th className="text-right px-4 py-3 font-medium">Payout Timing</th>
-                      {!isPreview && (
-                        <th className="text-left px-4 py-3 font-medium">Downline IDs</th>
-                      )}
-                      <th className="text-right px-4 py-3 font-medium">Net Payout (Sim)</th>
-                      <th className="text-right px-5 py-3 font-medium">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#2B3139]/60 font-mono tabular-nums">
-                    {LEVEL_COMMISSION_RULES.map((rule) => {
-                      const lvlMembers = downlineByLevel.get(rule.level) || [];
-                      const estLvlPayout = (simPartnerRoiUsdt * rule.commissionPct) / 100;
-                      const netLvlPayout =
-                        estLvlPayout *
-                        (1 - (adminConfig.adminDeductionEnabled ? adminConfig.adminDeductionPct : 0) / 100);
-                      return (
-                        <tr key={rule.level} className="hover:bg-[#2B3139]/25">
-                          <td className="px-5 py-3 font-bold text-[#EAECEF]">
-                            Level {rule.level}
-                          </td>
-                          <td className="px-4 py-3 text-right font-bold text-[#F0B90B]">
-                            {rule.commissionPct}%
-                          </td>
-                          <td className="px-4 py-3 text-right text-[#0ECB81] font-sans font-semibold">
-                            Instant on Investment
-                          </td>
-                          {!isPreview && (
-                            <td className="px-4 py-3">
-                              {lvlMembers.length === 0 ? (
-                                <span className="text-[#848E9C] font-sans">—</span>
-                              ) : (
-                                <div className="flex flex-wrap gap-1">
-                                  {lvlMembers.map((m) => (
-                                    <span
-                                      key={m.userId}
-                                      title={`${m.fullName} (${m.uid}) · ${m.selfInvestmentUsdt.toFixed(2)} USDT`}
-                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                                        m.legType === 'STRONGER_LEG'
-                                          ? 'bg-[#0ECB81]/10 border-[#0ECB81]/30 text-[#0ECB81]'
-                                          : 'bg-[#F0B90B]/10 border-[#F0B90B]/30 text-[#F0B90B]'
-                                      }`}
-                                    >
-                                      {m.uid}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </td>
-                          )}
-                          <td className="px-4 py-3 text-right text-[#0ECB81] font-semibold">
-                            +{netLvlPayout.toFixed(2)} USDT
-                          </td>
-                          <td className="px-5 py-3 text-right">
-                            <span className="font-bold text-[#0ECB81]">
-                              INSTANT OPEN
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            {/* Interactive ROI-on-ROI Calculator */}
-            <div className="lg:col-span-4 bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 space-y-4 h-fit">
-              <div className="flex items-center gap-2">
-                <Calculator className="w-5 h-5 text-[#F0B90B]" />
-                <h3 className="text-base font-bold text-[#EAECEF]">ROI-on-ROI Calculator</h3>
-              </div>
-              <p className="text-xs text-[#848E9C]">
-                Estimate your sharing commission when a partner at any level invests in a Smart Yield Returns cycle.
-              </p>
-
-              <div>
-                <label className="block text-xs text-[#848E9C] mb-1.5">
-                  Downline Partner Investment (USDT)
-                </label>
-                <input
-                  type="number"
-                  min={10}
-                  value={simDownlineInvestment}
-                  onChange={(e) => setSimDownlineInvestment(e.target.value)}
-                  className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F0B90B] rounded-lg text-sm font-mono text-[#EAECEF] outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs text-[#848E9C] mb-1.5">Partner Cycle Duration</label>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {CYCLE_ORDER.map((d) => (
-                    <button
-                      key={d}
-                      type="button"
-                      onClick={() => setSimCycleDays(d)}
-                      className={`h-9 rounded-lg text-xs font-mono font-bold transition-colors ${
-                        simCycleDays === d
-                          ? 'bg-[#F0B90B] text-[#0B0E11]'
-                          : 'bg-[#0B0E11] border border-[#2B3139] text-[#EAECEF]'
-                      }`}
-                    >
-                      {d}D
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-[#2B3139] space-y-2 text-xs font-mono tabular-nums">
-                <div className="flex justify-between">
-                  <span className="text-[#848E9C]">Partner Gross Yield</span>
-                  <span className="text-[#EAECEF]">{simPartnerRoiUsdt.toFixed(2)} USDT</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#848E9C]">L1 Commission (20%)</span>
-                  <span className="text-[#0ECB81]">+{((simPartnerRoiUsdt * 20) / 100).toFixed(2)} USDT</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#848E9C]">L2 Commission (10%)</span>
-                  <span className="text-[#0ECB81]">+{((simPartnerRoiUsdt * 10) / 100).toFixed(2)} USDT</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#848E9C]">L3 Commission (6%)</span>
-                  <span className="text-[#0ECB81]">+{((simPartnerRoiUsdt * 6) / 100).toFixed(2)} USDT</span>
-                </div>
-                <div className="flex justify-between font-bold pt-2 border-t border-[#2B3139]">
-                  <span className="text-[#EAECEF]">Total 12-Level Pool (50%)</span>
-                  <span className="text-[#F0B90B]">+{(simPartnerRoiUsdt * 0.5).toFixed(2)} USDT</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 3: RANK REWARDS */}
-      {activeTab === 'ranks' && (
-        <div className="space-y-5">
-          {/* Qualification Summary Bar */}
-          <div className="bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h3 className="text-base font-bold text-[#EAECEF]">
-                Binary Matching Rank Rewards (Fresh Leg Volume · Strong &amp; Weaker Leg)
-              </h3>
-              <p className="text-xs text-[#848E9C]">
-                Requires min <strong className="text-[#EAECEF] font-mono">{adminConfig.minSelfInvestmentForRankUsdt} USDT</strong> self investment. Withdrawing matured funds subtracts from active volume. Previously claimed rank volumes are consumed so advancing ranks require <strong className="text-[#F0B90B]">fresh leg business volume</strong>, and claimed ranks cannot be re-achieved.
-                {adminConfig.adminDeductionEnabled &&
-                  ` (${adminConfig.adminDeductionPct}% Admin Deduction applies)`}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums shrink-0">
-              <div>
-                <div className="text-[#848E9C]">Self Investment</div>
-                <div
-                  className={`font-bold ${
-                    networkStats.selfInvestmentUsdt >= adminConfig.minSelfInvestmentForRankUsdt
-                      ? 'text-[#0ECB81]'
-                      : 'text-[#F6465D]'
-                  }`}
-                >
-                  {networkStats.selfInvestmentUsdt.toFixed(2)} / {adminConfig.minSelfInvestmentForRankUsdt} USDT
-                </div>
-              </div>
-              <div>
-                <div className="text-[#848E9C]">Fresh Strong / Weak</div>
-                <div className="font-bold text-[#0ECB81]">
-                  ${freshVolumes.freshStrongLegUsdt.toLocaleString()} / ${freshVolumes.freshWeakerLegUsdt.toLocaleString()}
-                </div>
-              </div>
-              <div>
-                <div className="text-[#848E9C]">Total (Consumed ${freshVolumes.consumedVolumeUsdt.toLocaleString()})</div>
-                <div className="font-bold text-[#F0B90B]">
-                  ${effectiveStrongLegUsdt.toLocaleString()} / ${effectiveWeakerLegUsdt.toLocaleString()}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* 10 Rank Reward Matrix */}
-          <div className="bg-[#181A20] border border-[#2B3139] rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead className="bg-[#0B0E11]/50 text-[#848E9C] border-b border-[#2B3139]">
-                  <tr>
-                    <th className="text-left px-5 py-3.5 font-medium">Rank</th>
-                    <th className="text-left px-4 py-3.5 font-medium">Stronger Leg ({adminConfig.equalOrHigherMatching ? '≥' : '>'})</th>
-                    <th className="text-left px-4 py-3.5 font-medium">Weaker Leg ({adminConfig.equalOrHigherMatching ? '≥' : '>'})</th>
-                    <th className="text-right px-4 py-3.5 font-medium">Instant Reward</th>
-                    <th className="text-right px-4 py-3.5 font-medium">Recurring / Turnover Share</th>
-                    <th className="text-right px-4 py-3.5 font-medium">Net After Admin ({deductionPct}%)</th>
-                    <th className="text-right px-5 py-3.5 font-medium">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#2B3139]/60">
-                  {RANK_REWARD_TIERS.map((tier) => {
-                    const instantGross =
-                      tier.id === 'silver' ? adminConfig.silverInstantUsdt : tier.instantRewardUsdt;
-                    const weeklyGross =
-                      tier.id === 'silver' ? adminConfig.silverWeeklyUsdt : tier.weeklyRewardUsdt;
-                    const weeks =
-                      tier.id === 'silver' ? adminConfig.silverWeeks : tier.weeklyDurationWeeks;
-
-                    const netInstant = instantGross * (1 - deductionPct / 100);
-                    const claimed = networkStats.claimedRankIds.includes(tier.id);
-                    const qualified = isPreview
-                      ? false
-                      : isRankQualified(tier, {
-                          selfInvestmentUsdt: networkStats.selfInvestmentUsdt,
-                          strongLegVolumeUsdt: effectiveStrongLegUsdt,
-                          weakerLegVolumeUsdt: effectiveWeakerLegUsdt,
-                          strongLegAchievers: networkStats.strongLegAchievers,
-                          weakerLegAchievers: networkStats.weakerLegAchievers,
-                          admin: adminConfig,
-                          claimedRankIds: networkStats.claimedRankIds,
-                          rankConsumedVolumeUsdt: networkStats.rankConsumedVolumeUsdt,
-                        });
-                    const silverDisabled =
-                      tier.id === 'silver' && !adminConfig.silverRankAdminOptionEnabled;
-
-                    return (
-                      <tr key={tier.id} className="hover:bg-[#2B3139]/25">
-                        <td className="px-5 py-3.5">
-                          <div className="font-bold text-[#EAECEF] flex items-center gap-2">
-                            <Award className="w-4 h-4 text-[#F0B90B] shrink-0" />
-                            <span>{tier.name}</span>
-                          </div>
-                          {tier.adminControlled && (
-                            <div className="text-[10px] text-[#F0B90B] mt-0.5">
-                              Admin Configurable Option
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3.5 font-mono text-[#EAECEF]">{tier.strongLegLabel}</td>
-                        <td className="px-4 py-3.5 font-mono text-[#EAECEF]">{tier.weakerLegLabel}</td>
-                        <td className="px-4 py-3.5 text-right font-mono tabular-nums font-bold text-[#0ECB81]">
-                          ${instantGross.toLocaleString()}
-                        </td>
-                        <td className="px-4 py-3.5 text-right font-mono tabular-nums text-[#EAECEF]">
-                          {tier.dailyUnlimitedUsdt
-                            ? `$${tier.dailyUnlimitedUsdt.toLocaleString()} / Day Unlimited + ${tier.companyTurnoverSharePct}% Turnover`
-                            : `$${weeklyGross.toLocaleString()} × ${weeks} Weeks`}
-                        </td>
-                        <td className="px-4 py-3.5 text-right font-mono tabular-nums text-[#F0B90B] font-semibold">
-                          ${netInstant.toLocaleString(undefined, { maximumFractionDigits: 2 })} Instant
-                        </td>
-                        <td className="px-5 py-3.5 text-right">
-                          {isPreview ? (
-                            <button
-                              type="button"
-                              onClick={() => onRequireAuth?.()}
-                              className="px-3 py-1.5 rounded-lg bg-[#0B0E11] border border-[#2B3139] hover:border-[#F0B90B] text-xs font-semibold text-[#F0B90B]"
-                            >
-                              Join Plan
-                            </button>
-                          ) : claimed ? (
-                            <span className="inline-flex items-center gap-1 text-xs font-bold text-[#0ECB81]">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> Claimed
-                            </span>
-                          ) : silverDisabled ? (
-                            <span className="text-xs text-[#848E9C]">Paused by Admin</span>
-                          ) : qualified ? (
-                            <button
-                              type="button"
-                              disabled={!hasActiveYieldPlan || busyId === tier.id}
-                              title={
-                                !hasActiveYieldPlan
-                                  ? 'Active Smart Yield Returns investment required to claim Rank Income.'
-                                  : undefined
-                              }
-                              onClick={() => handleClaimRank(tier.id, tier.name)}
-                              className={`px-3.5 py-1.5 rounded-lg font-bold text-xs whitespace-nowrap ${
-                                !hasActiveYieldPlan
-                                  ? 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
-                                  : 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] cursor-pointer'
-                              }`}
-                            >
-                              {!hasActiveYieldPlan
-                                ? 'Reinvest to Claim'
-                                : busyId === tier.id
-                                ? 'Claiming...'
-                                : 'Claim Instant'}
-                            </button>
-                          ) : (
-                            <span className="text-xs text-[#848E9C]">In Progress</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: ADMIN OPTIONS */}
-      {activeTab === 'admin' && !isPreview && isSuperAdminUser && (
         <form onSubmit={handleSaveAdmin} className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* Left: Global Admin Deduction & Silver Rank Control */}
           <div className="lg:col-span-6 bg-[#181A20] border border-[#2B3139] rounded-2xl p-5 space-y-5">
@@ -1658,6 +1145,7 @@ export const BusinessPlanView: React.FC<BusinessPlanViewProps> = ({
             </button>
           </div>
         </form>
+        </div>
       )}
     </div>
   );

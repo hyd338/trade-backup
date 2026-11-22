@@ -8,6 +8,7 @@ import {
   Clock,
   Copy,
   Crown,
+  ExternalLink,
   Link2,
   Lock,
   TrendingUp,
@@ -19,9 +20,12 @@ import {
   FIXED_INVESTMENT_PLANS,
   LEVEL_COMMISSION_RULES,
   LEVEL_UNLOCK_MILESTONES,
+  RANK_HOT_WALLET_ADDRESS,
   RANK_REWARD_TIERS,
   computeUnlockedLevels,
   formatCycleDurationLabel,
+  getRankPeriodicBonusStatus,
+  hasActiveSmartYieldPlan,
   isRankQualified,
 } from '../data/businessPlan';
 import { copyTextToClipboard } from '../utils/clipboard';
@@ -49,6 +53,22 @@ interface MemberDashboardViewProps {
   referralTreeLoading?: boolean;
   referralTreeError?: string | null;
   onRefreshReferralTree?: () => void;
+  onClaimRank?: (rankId: string) => Promise<{
+    netInstantUsdt?: number;
+    txHash?: string;
+    fromHotWallet?: string;
+    explorerUrl?: string;
+  } | void>;
+  onClaimRankBonus?: (
+    rankId: string,
+    bonusType: 'WEEKLY' | 'DAILY'
+  ) => Promise<{
+    netBonusUsdt?: number;
+    txHash?: string;
+    fromHotWallet?: string;
+    explorerUrl?: string;
+    cycleIndex?: number;
+  } | void>;
   onNavigate: (route: AppRoute) => void;
   onOpenAssets?: (mode: 'DEPOSIT' | 'WITHDRAW') => void;
 }
@@ -86,16 +106,89 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
   referralTreeLoading = false,
   referralTreeError = null,
   onRefreshReferralTree,
+  onClaimRank,
+  onClaimRankBonus,
   onNavigate,
   onOpenAssets,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [copiedKey, setCopiedKey] = useState<'uid' | 'link' | null>(null);
+  const [rankBusyKey, setRankBusyKey] = useState<string | null>(null);
+  const [rankFeedback, setRankFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  const hasActiveYieldPlan = useMemo(
+    () => hasActiveSmartYieldPlan(fixedInvestments, nowMs),
+    [fixedInvestments, nowMs]
+  );
+
+  const formatCooldownShort = (ms: number) => {
+    if (ms <= 0) return 'Ready';
+    const d = Math.floor(ms / 86_400_000);
+    const h = Math.floor((ms % 86_400_000) / 3_600_000);
+    const m = Math.floor((ms % 3_600_000) / 60_000);
+    if (d > 0) return `${d}d ${h}h`;
+    return `${h}h ${m}m`;
+  };
+
+  const handleDashboardClaimInstant = async (rankId: string, rankName: string) => {
+    if (!onClaimRank) {
+      onNavigate('business_plan');
+      return;
+    }
+    setRankBusyKey(`INSTANT:${rankId}`);
+    setRankFeedback(null);
+    try {
+      const res = await onClaimRank(rankId);
+      const txHash = res && typeof res === 'object' ? res.txHash : undefined;
+      const netAmt = res && typeof res === 'object' ? res.netInstantUsdt : undefined;
+      setRankFeedback({
+        type: 'ok',
+        text: txHash
+          ? `${rankName} Instant Reward (${netAmt ? `$${netAmt.toFixed(2)} ` : ''}USDT) sent on-chain from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}! Tx: ${txHash}`
+          : `${rankName} Instant Reward claimed from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}.`,
+      });
+    } catch (err) {
+      setRankFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to claim instant rank reward.',
+      });
+    } finally {
+      setRankBusyKey(null);
+    }
+  };
+
+  const handleDashboardClaimBonus = async (
+    rankId: string,
+    rankName: string,
+    bonusType: 'WEEKLY' | 'DAILY'
+  ) => {
+    if (!onClaimRankBonus) return;
+    setRankBusyKey(`${bonusType}:${rankId}`);
+    setRankFeedback(null);
+    try {
+      const res = await onClaimRankBonus(rankId, bonusType);
+      const txHash = res && typeof res === 'object' ? res.txHash : undefined;
+      const netAmt = res && typeof res === 'object' ? res.netBonusUsdt : undefined;
+      setRankFeedback({
+        type: 'ok',
+        text: txHash
+          ? `${rankName} ${bonusType === 'WEEKLY' ? 'Weekly' : 'Daily'} Bonus (${netAmt ? `$${netAmt.toFixed(2)} ` : ''}USDT) sent on-chain from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}! Tx: ${txHash}`
+          : `${rankName} ${bonusType === 'WEEKLY' ? 'Weekly' : 'Daily'} Bonus claimed from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}.`,
+      });
+    } catch (err) {
+      setRankFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to claim rank bonus from Hot Wallet.',
+      });
+    } finally {
+      setRankBusyKey(null);
+    }
+  };
 
   const usdtFree = wallets.find((w) => w.asset === 'USDT')?.free ?? 0;
 
@@ -219,19 +312,19 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
         <div className="flex flex-nowrap items-center gap-1.5 sm:gap-2.5 w-full md:w-auto shrink-0">
           <button
             type="button"
-            onClick={() => onNavigate('business_plan')}
-            className="h-8 sm:h-9 px-2 sm:px-3.5 rounded-lg sm:rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-[11px] sm:text-xs inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <TrendingUp className="w-3.5 h-3.5 shrink-0" />
-            <span>Invest in Yield Cycle</span>
-          </button>
-          <button
-            type="button"
             onClick={() => (onOpenAssets ? onOpenAssets('DEPOSIT') : onNavigate('assets'))}
             className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-lg sm:rounded-xl bg-[#181A20] border border-[#2B3139] hover:border-[#0ECB81] text-[#EAECEF] font-semibold text-[11px] sm:text-xs inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Wallet className="w-3.5 h-3.5 text-[#0ECB81] shrink-0" />
             <span>Asset</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('business_plan')}
+            className="h-8 sm:h-9 px-2.5 sm:px-3.5 rounded-lg sm:rounded-xl bg-[#181A20] border border-[#2B3139] hover:border-[#F0B90B] text-[#EAECEF] font-semibold text-[11px] sm:text-xs inline-flex items-center justify-center gap-1 sm:gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <TrendingUp className="w-3.5 h-3.5 text-[#F0B90B] shrink-0" />
+            <span>Wealth Plan</span>
           </button>
           <button
             type="button"
@@ -526,28 +619,6 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
 
       {/* COMPLETE BUSINESS PLAN AT THE BOTTOM OF DASHBOARD */}
       <section className="space-y-6 pt-4 border-t border-[#2B3139]">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <div className="text-xs font-semibold text-[#F0B90B]">
-              Trade Engine Complete Business Plan
-            </div>
-            <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#EAECEF] text-balance">
-              Fixed Return Yield Cycles · 12-Level ROI-on-ROI · 10 Achievement Ranks
-            </h2>
-            <p className="text-xs sm:text-sm text-[#848E9C]">
-              Min 10 USDT · Auto-return to initiator wallet on expiry · Admin Deduction: {adminConfig.adminDeductionEnabled ? `${adminConfig.adminDeductionPct}% Active` : '0%'} · Leg Matching: {adminConfig.equalOrHigherMatching ? 'Equal or Higher' : 'Strictly Greater'}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('business_plan')}
-            className="h-10 px-4 rounded-xl bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer self-start md:self-auto"
-          >
-            <TrendingUp className="w-4 h-4" />
-            <span>Open Interactive Yield Plan</span>
-          </button>
-        </div>
-
         {/* Part A: All 4 Fixed Return Yield Cycles */}
         <div className="space-y-3">
           <h3 className="text-base font-bold text-[#EAECEF]">
@@ -709,7 +780,7 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
             <div className="flex items-center gap-2">
               <Crown className="w-4 h-4 text-[#F0B90B]" />
               <h3 className="text-base font-bold text-[#EAECEF]">
-                Part 3 · Binary Matching Rank Rewards (Silver Rank – Elite Supreme Rank)
+                Part 3 · Binary Matching Rank Rewards
               </h3>
             </div>
             <div className="flex flex-wrap items-center gap-4 text-xs font-mono tabular-nums text-[#848E9C]">
@@ -762,8 +833,20 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
                       strongLegAchievers: networkStats.strongLegAchievers,
                       weakerLegAchievers: networkStats.weakerLegAchievers,
                       admin: adminConfig,
+                      claimedRankIds: networkStats.claimedRankIds,
+                      rankConsumedVolumeUsdt: networkStats.rankConsumedVolumeUsdt,
                     });
                     const claimed = networkStats.claimedRankIds.includes(tier.id);
+                    const bonusStatus = getRankPeriodicBonusStatus({
+                      tier,
+                      admin: adminConfig,
+                      claimedRankIds: networkStats.claimedRankIds,
+                      rankBonusProgress: networkStats.rankBonusProgress,
+                      nowMs,
+                    });
+                    const latestTx = (networkStats.rankBonusClaims || []).find(
+                      (c) => c.rankId === tier.id
+                    );
 
                     return (
                       <tr key={tier.id} className="hover:bg-[#2B3139]/25">
@@ -788,16 +871,93 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
                         </td>
                         <td className="px-5 py-3 text-right">
                           {claimed ? (
-                            <span className="inline-flex items-center gap-1 font-bold text-[#0ECB81]">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> Claimed
-                            </span>
+                            <div className="inline-flex flex-col items-end gap-1">
+                              <span className="inline-flex items-center gap-1 font-bold text-[#0ECB81]">
+                                <CheckCircle2 className="w-3.5 h-3.5" /> Instant Claimed
+                                {latestTx?.explorerUrl && (
+                                  <a
+                                    href={latestTx.explorerUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="text-[#F0B90B] hover:underline ml-1 inline-flex items-center gap-0.5"
+                                    title="View on BscScan"
+                                  >
+                                    Tx <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                )}
+                              </span>
+
+                              {bonusStatus.hasWeeklyProgram && onClaimRankBonus && (
+                                bonusStatus.weeklyCompleted ? (
+                                  <span className="text-[10px] font-mono text-[#0ECB81]">
+                                    Weekly {bonusStatus.weeklyClaimedCount}/{bonusStatus.maxWeeks} Done
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !hasActiveYieldPlan ||
+                                      !bonusStatus.canClaimWeekly ||
+                                      rankBusyKey === `WEEKLY:${tier.id}`
+                                    }
+                                    onClick={() => handleDashboardClaimBonus(tier.id, tier.name, 'WEEKLY')}
+                                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold whitespace-nowrap ${
+                                      hasActiveYieldPlan && bonusStatus.canClaimWeekly
+                                        ? 'bg-[#0ECB81] hover:bg-[#34D399] text-[#0B0E11] cursor-pointer'
+                                        : 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
+                                    }`}
+                                    title={`Claim Weekly Bonus ($${bonusStatus.netWeekly}) from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}`}
+                                  >
+                                    {rankBusyKey === `WEEKLY:${tier.id}`
+                                      ? 'Sending...'
+                                      : bonusStatus.canClaimWeekly
+                                      ? `Claim Weekly $${bonusStatus.netWeekly} (${bonusStatus.weeklyClaimedCount}/${bonusStatus.maxWeeks})`
+                                      : `Weekly ${bonusStatus.weeklyClaimedCount}/${bonusStatus.maxWeeks} · ${formatCooldownShort(bonusStatus.weeklyRemainingMs)}`}
+                                  </button>
+                                )
+                              )}
+
+                              {bonusStatus.hasDailyProgram && onClaimRankBonus && (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    !hasActiveYieldPlan ||
+                                    !bonusStatus.canClaimDaily ||
+                                    rankBusyKey === `DAILY:${tier.id}`
+                                  }
+                                  onClick={() => handleDashboardClaimBonus(tier.id, tier.name, 'DAILY')}
+                                  className={`px-2.5 py-1 rounded-md text-[11px] font-bold whitespace-nowrap ${
+                                    hasActiveYieldPlan && bonusStatus.canClaimDaily
+                                      ? 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] cursor-pointer'
+                                      : 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
+                                  }`}
+                                  title={`Claim Daily Bonus ($${bonusStatus.netDaily}) from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}`}
+                                >
+                                  {rankBusyKey === `DAILY:${tier.id}`
+                                    ? 'Sending...'
+                                    : bonusStatus.canClaimDaily
+                                    ? `Claim Daily $${bonusStatus.netDaily} (#${bonusStatus.dailyClaimedCount + 1})`
+                                    : `Daily (#${bonusStatus.dailyClaimedCount}) · ${formatCooldownShort(bonusStatus.dailyRemainingMs)}`}
+                                </button>
+                              )}
+                            </div>
                           ) : qualified ? (
                             <button
                               type="button"
-                              onClick={() => onNavigate('business_plan')}
-                              className="px-3 py-1 rounded-lg bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-bold whitespace-nowrap cursor-pointer"
+                              disabled={!hasActiveYieldPlan || rankBusyKey === `INSTANT:${tier.id}`}
+                              onClick={() => handleDashboardClaimInstant(tier.id, tier.name)}
+                              className={`px-3 py-1 rounded-lg font-bold whitespace-nowrap ${
+                                !hasActiveYieldPlan
+                                  ? 'bg-[#2B3139] text-[#848E9C] cursor-not-allowed'
+                                  : 'bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] cursor-pointer'
+                              }`}
+                              title={`Claim Instant Reward directly from Hot Wallet ${RANK_HOT_WALLET_ADDRESS}`}
                             >
-                              Claim in Wealth Plan
+                              {!hasActiveYieldPlan
+                                ? 'Reinvest to Claim'
+                                : rankBusyKey === `INSTANT:${tier.id}`
+                                ? 'Sending...'
+                                : 'Claim Instant'}
                             </button>
                           ) : (
                             <span className="text-[#848E9C]">In Progress</span>
@@ -809,6 +969,17 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
                 </tbody>
               </table>
             </div>
+            {rankFeedback && (
+              <div
+                className={`mx-4 my-3 px-3.5 py-2.5 rounded-xl border text-xs font-medium ${
+                  rankFeedback.type === 'ok'
+                    ? 'bg-[#0ECB81]/10 border-[#0ECB81]/40 text-[#0ECB81]'
+                    : 'bg-[#F6465D]/10 border-[#F6465D]/40 text-[#F6465D]'
+                }`}
+              >
+                {rankFeedback.text}
+              </div>
+            )}
           </div>
         </div>
       </section>
