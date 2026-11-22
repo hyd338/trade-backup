@@ -230,67 +230,23 @@ const CACHED_STATE_KEY = 'te_cached_state_v1';
 const CACHED_TREE_KEY = 'te_cached_tree_v1';
 const CACHED_ADMIN_KEY = 'te_cached_admin_v1';
 
-function readTokenScopedCache<T>(storageKey: string): T | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const token = getStoredToken();
-    if (!token) return null;
-    const raw = window.sessionStorage.getItem(storageKey);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { tokenPrefix?: string; data?: T };
-    if (parsed?.tokenPrefix === token.slice(0, 16) && parsed?.data) {
-      return parsed.data;
-    }
-  } catch {
-    // Ignore storage read errors
-  }
-  return null;
-}
-
-function writeTokenScopedCache<T>(storageKey: string, data: T | null): void {
+function clearLegacySessionCaches(): void {
   if (typeof window === 'undefined') return;
   try {
-    const token = getStoredToken();
-    if (!data || !token) {
-      window.sessionStorage.removeItem(storageKey);
-      return;
-    }
-    window.sessionStorage.setItem(
-      storageKey,
-      JSON.stringify({ tokenPrefix: token.slice(0, 16), data })
-    );
+    window.sessionStorage.removeItem(CACHED_STATE_KEY);
+    window.sessionStorage.removeItem(CACHED_TREE_KEY);
+    window.sessionStorage.removeItem(CACHED_ADMIN_KEY);
   } catch {
-    // Ignore storage quota / privacy mode errors
+    // Ignore storage access errors
   }
-}
-
-function readCachedSessionState(): TradingState | null {
-  const cached = readTokenScopedCache<TradingState>(CACHED_STATE_KEY);
-  return cached?.user?.id ? cached : null;
-}
-
-function writeCachedSessionState(state: TradingState | null): void {
-  writeTokenScopedCache(CACHED_STATE_KEY, state);
 }
 
 export default function App() {
-  const initialCachedState = useMemo(() => readCachedSessionState(), []);
-  const initialCachedTree = useMemo(
-    () => readTokenScopedCache<MemberReferralTreeSnapshot>(CACHED_TREE_KEY),
-    []
-  );
-  const initialCachedAdmin = useMemo(
-    () => readTokenScopedCache<AdminBackOfficeSnapshot>(CACHED_ADMIN_KEY),
-    []
-  );
-  const [authChecked, setAuthChecked] = useState<boolean>(
-    () => Boolean(initialCachedState) || !getStoredToken()
-  );
-  const [tradingState, setTradingStateRaw] = useState<TradingState | null>(initialCachedState);
-  const setTradingState = useCallback((next: TradingState | null) => {
-    setTradingStateRaw(next);
-    writeCachedSessionState(next);
+  useEffect(() => {
+    clearLegacySessionCaches();
   }, []);
+  const [authChecked, setAuthChecked] = useState<boolean>(() => !getStoredToken());
+  const [tradingState, setTradingState] = useState<TradingState | null>(null);
   const [newUidBanner, setNewUidBanner] = useState<string | null>(null);
   const [referralSignupCode, setReferralSignupCode] = useState<string | null>(() => {
     const parsed = parseReferralUrlParams();
@@ -307,11 +263,7 @@ export default function App() {
     } catch {
       // Ignore
     }
-    return initialCachedState &&
-      (initialCachedState.user.role === 'SUPER_ADMIN' ||
-        initialCachedState.user.tradeEngineUid === 'TE-ADMIN-0001')
-      ? 'admin_backoffice'
-      : 'dashboard';
+    return 'dashboard';
   });
   const [assetsInitialMode, setAssetsInitialMode] = useState<'DEPOSIT' | 'WITHDRAW' | 'HISTORY'>('DEPOSIT');
   const [genealogyLevelFilter, setGenealogyLevelFilter] = useState<number | 'ALL'>('ALL');
@@ -338,20 +290,11 @@ export default function App() {
     mode: 'login' | 'register';
     uid: string;
   } | null>(null);
-  const [adminSnapshot, setAdminSnapshotRaw] = useState<AdminBackOfficeSnapshot | null>(initialCachedAdmin);
-  const setAdminSnapshot = useCallback((next: AdminBackOfficeSnapshot | null) => {
-    setAdminSnapshotRaw(next);
-    writeTokenScopedCache(CACHED_ADMIN_KEY, next);
-  }, []);
+  const [adminSnapshot, setAdminSnapshot] = useState<AdminBackOfficeSnapshot | null>(null);
   const [adminLoading, setAdminLoading] = useState(false);
   const [adminError, setAdminError] = useState<string | null>(null);
-  const [memberReferralTree, setMemberReferralTreeRaw] = useState<MemberReferralTreeSnapshot | null>(
-    initialCachedTree
-  );
-  const setMemberReferralTree = useCallback((next: MemberReferralTreeSnapshot | null) => {
-    setMemberReferralTreeRaw(next);
-    writeTokenScopedCache(CACHED_TREE_KEY, next);
-  }, []);
+  const [memberReferralTree, setMemberReferralTree] =
+    useState<MemberReferralTreeSnapshot | null>(null);
   const [memberTreeLoading, setMemberTreeLoading] = useState(false);
   const [memberTreeError, setMemberTreeError] = useState<string | null>(null);
 
@@ -572,6 +515,44 @@ export default function App() {
     };
     checkAuth();
   }, [loadUserState, loadAdminOverview, loadMemberReferralTree, setTradingState]);
+
+  // Refresh live state immediately when mobile browser restores from bfcache or tab becomes visible
+  useEffect(() => {
+    if (!tradingState?.user.id) return;
+    const refreshActiveViews = () => {
+      loadUserState().catch(() => undefined);
+      const r = routeRef.current;
+      if (
+        r === 'dashboard' ||
+        r === 'business_plan' ||
+        r === 'genealogy' ||
+        r === 'genealogy_levels' ||
+        r === 'genealogy_ledger' ||
+        r.startsWith('my_earnings')
+      ) {
+        loadMemberReferralTree({ silent: true }).catch(() => undefined);
+      }
+      if (r === 'admin_backoffice') {
+        loadAdminOverview(adminRootUidRef.current, { silent: true }).catch(() => undefined);
+      }
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        refreshActiveViews();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshActiveViews();
+      }
+    };
+    window.addEventListener('pageshow', onPageShow);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pageshow', onPageShow);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [tradingState?.user.id, loadUserState, loadMemberReferralTree, loadAdminOverview]);
 
   // Idle background prefetcher so switching tabs is instantaneous with zero buffering
   useEffect(() => {

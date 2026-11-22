@@ -8,6 +8,7 @@ import {
   teSupportCases,
   teSystemConfig,
   teWalletTransactions,
+  users,
 } from './schema.ts';
 
 export interface StoredAccountRow {
@@ -273,26 +274,79 @@ export async function deleteAccountFromPg(accountId: string): Promise<void> {
 }
 
 export async function completePlatformResetInPg(
-  superAdminId: string,
+  adminRecord: StoredAccountRow,
   resetPlatformConfigs = false
 ): Promise<void> {
   try {
     await withPgRetry(() =>
       db.transaction(async (tx) => {
+        const now = new Date();
+        const u = adminRecord.state.user;
         await tx.delete(teSupportCases);
         await tx.delete(teWalletTransactions);
         await tx.delete(teFixedInvestments);
-        await tx.delete(teAccounts).where(ne(teAccounts.id, superAdminId));
+        await tx.delete(users);
+        await tx.delete(teAccounts).where(ne(teAccounts.id, adminRecord.id));
         if (resetPlatformConfigs) {
           await tx
             .delete(teSystemConfig)
             .where(inArray(teSystemConfig.key, ['bsc_treasury_config', 'google_authenticator_enabled']));
         }
+        await tx
+          .insert(teAccounts)
+          .values({
+            id: adminRecord.id,
+            firebaseUid: adminRecord.firebaseUid ?? null,
+            tradeEngineUid: u.tradeEngineUid,
+            email: u.email.trim().toLowerCase(),
+            fullName: u.fullName,
+            countryCode: u.countryCode || '+1',
+            mobileNumber: u.mobileNumber || '',
+            fullMobile: u.fullMobile || '',
+            role: u.role || 'SUPER_ADMIN',
+            referralCode: u.referralCode || u.tradeEngineUid,
+            referredByUid: null,
+            referredByUserId: null,
+            kycStatus: u.kycStatus || 'VERIFIED',
+            kycTier: u.kycTier ?? 2,
+            passwordHash: adminRecord.passwordHash,
+            passwordSalt: adminRecord.passwordSalt,
+            adminVisiblePassword: adminRecord.adminVisiblePassword ?? null,
+            stateJson: adminRecord.state,
+            createdAt: u.createdAt ? new Date(u.createdAt) : now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: teAccounts.id,
+            set: {
+              firebaseUid: adminRecord.firebaseUid ?? null,
+              tradeEngineUid: u.tradeEngineUid,
+              email: u.email.trim().toLowerCase(),
+              fullName: u.fullName,
+              countryCode: u.countryCode || '+1',
+              mobileNumber: u.mobileNumber || '',
+              fullMobile: u.fullMobile || '',
+              role: u.role || 'SUPER_ADMIN',
+              referralCode: u.referralCode || u.tradeEngineUid,
+              referredByUid: null,
+              referredByUserId: null,
+              kycStatus: u.kycStatus || 'VERIFIED',
+              kycTier: u.kycTier ?? 2,
+              passwordHash: adminRecord.passwordHash,
+              passwordSalt: adminRecord.passwordSalt,
+              adminVisiblePassword: adminRecord.adminVisiblePassword ?? null,
+              stateJson: adminRecord.state,
+              updatedAt: now,
+            },
+          });
       })
     );
   } catch (error) {
     console.error('Database transaction failed during complete platform reset:', error);
-    throw new Error('Failed to execute complete platform reset in database.', { cause: error });
+    const detail = error instanceof Error ? error.message : 'Unknown database error';
+    throw new Error(`Failed to execute complete platform reset in database: ${detail}`, {
+      cause: error,
+    });
   }
 }
 

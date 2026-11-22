@@ -291,7 +291,9 @@ async function startServer() {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
     if (req.path.startsWith('/api/')) {
-      res.setHeader('Cache-Control', 'no-store, max-age=0');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
     }
     next();
   });
@@ -641,20 +643,13 @@ async function startServer() {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
-      const etag = `W/"state-${getStoreRevision()}-${userId}"`;
-      res.setHeader('Cache-Control', 'private, no-cache');
-      res.setHeader('ETag', etag);
-      if (req.headers['if-none-match'] === etag) {
-        res.status(304).end();
-        return;
-      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
       const state = await getUserStateById(userId);
       if (!state) {
         res.status(404).json({ error: 'Account state not found.' });
         return;
       }
-      const postEtag = `W/"state-${getStoreRevision()}-${userId}"`;
-      res.setHeader('ETag', postEtag);
       res.json({ state: sanitizeStateForClient(state) });
     } catch (error) {
       console.error('User state route error:', error);
@@ -666,19 +661,13 @@ async function startServer() {
     try {
       const userId = await requireUserId(req, res);
       if (!userId) return;
-      const etag = `W/"tree-${getStoreRevision()}-${userId}"`;
-      res.setHeader('Cache-Control', 'private, no-cache');
-      res.setHeader('ETag', etag);
-      if (req.headers['if-none-match'] === etag) {
-        res.status(304).end();
-        return;
-      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
       const result = await getMemberReferralTree(userId);
       if ('error' in result) {
         res.status(404).json({ error: result.error });
         return;
       }
-      res.setHeader('ETag', `W/"tree-${getStoreRevision()}-${userId}"`);
       res.json({ tree: result.tree });
     } catch (error) {
       console.error('Referral tree route error:', error);
@@ -1431,19 +1420,13 @@ async function startServer() {
       const userId = await requireUserId(req, res);
       if (!userId) return;
       const rootUid = req.query.rootUid ? String(req.query.rootUid) : undefined;
-      const etag = `W/"admin-${getStoreRevision()}-${(rootUid || 'root').toUpperCase()}"`;
-      res.setHeader('Cache-Control', 'private, no-cache');
-      res.setHeader('ETag', etag);
-      if (req.headers['if-none-match'] === etag) {
-        res.status(304).end();
-        return;
-      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
       const snapshot = await getAdminBackOfficeSnapshot(userId, rootUid);
       if ('error' in snapshot) {
         res.status(403).json({ error: snapshot.error });
         return;
       }
-      res.setHeader('ETag', `W/"admin-${getStoreRevision()}-${(rootUid || 'root').toUpperCase()}"`);
       res.json({ snapshot });
     } catch (error) {
       console.error('Admin overview route error:', error);
@@ -1680,7 +1663,11 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Admin data reset route error:', error);
-      res.status(500).json({ error: 'Unable to execute admin data reset.' });
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : 'Unable to execute admin data reset.';
+      res.status(500).json({ error: message });
     }
   });
 
@@ -2325,7 +2312,9 @@ async function startServer() {
       if (indexHtmlCache.raw) {
         const acceptEncoding = String(req.headers['accept-encoding'] || '');
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
         res.setHeader('Vary', 'Accept-Encoding');
         if (/\bbr\b/i.test(acceptEncoding) && indexHtmlCache.br) {
           res.setHeader('Content-Encoding', 'br');

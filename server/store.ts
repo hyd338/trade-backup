@@ -1352,7 +1352,7 @@ let pgDbCacheSignature = '';
 let pgDbLoadPromise: Promise<DatabaseSchema> | null = null;
 let verifiedAdminPasswordHash: string | null = null;
 
-let storeRevision = 1;
+let storeRevision = Date.now();
 const adminSnapshotMemo = new Map<string, { revision: number; snapshot: AdminBackOfficeSnapshot }>();
 const memberTreeMemo = new Map<string, { revision: number; tree: MemberReferralTreeSnapshot }>();
 let storeMutationListener:
@@ -1589,8 +1589,12 @@ async function persistDb(targetDb?: DatabaseSchema, dirtyUserIds?: string[]): Pr
   }
   const serialized = JSON.stringify(dbToWrite, null, 2);
   const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, serialized, 'utf8');
-  fs.renameSync(tmpPath, DB_PATH);
+  try {
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    fs.renameSync(tmpPath, DB_PATH);
+  } catch {
+    fs.writeFileSync(DB_PATH, serialized, 'utf8');
+  }
   try {
     fs.writeFileSync(DB_BACKUP_PATH, serialized, 'utf8');
     lastDbMtimeMs = fs.statSync(DB_PATH).mtimeMs;
@@ -6956,8 +6960,7 @@ export async function adminPerformDataReset(params: {
     lastFailedLevelPayoutAt.clear();
 
     if (isCloudSqlConfigured()) {
-      await completePlatformResetInPg(adminRec.id, resetConfigs);
-      await upsertAccountsToPg([
+      await completePlatformResetInPg(
         {
           id: adminRec.id,
           firebaseUid: adminRec.firebaseUid,
@@ -6966,7 +6969,8 @@ export async function adminPerformDataReset(params: {
           adminVisiblePassword: adminRec.adminVisiblePassword,
           state: adminRec.state,
         },
-      ]);
+        resetConfigs
+      );
       const freshBaseline = new Map<string, string>();
       freshBaseline.set(adminRec.id, JSON.stringify(adminRec));
       baselineSnapshots.set(db, freshBaseline);
@@ -6974,6 +6978,7 @@ export async function adminPerformDataReset(params: {
       pgDbCacheLoadedAt = Date.now();
       pgDbCacheSignature = `${adminRec.id}:${adminRec.state.user.tradeEngineUid}:0:0:0:VERIFIED`;
     } else {
+      dbCache = db;
       await deleteAllSupportCasesInStore();
       await persistDb(db);
     }
