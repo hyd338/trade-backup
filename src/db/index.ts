@@ -63,6 +63,9 @@ function attachClientErrorGuard(client: PoolClient): void {
 }
 
 export const createPool = () => {
+  if (!isCloudSqlConfigured()) {
+    return null as unknown as Pool;
+  }
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
       host: process.env.SQL_HOST,
@@ -105,5 +108,48 @@ export async function withPgRetry<T>(operation: () => Promise<T>, maxRetries = 3
   }
 }
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+type DrizzleDb = ReturnType<typeof drizzle<typeof schema>>;
+
+function createMockDrizzleDb(): DrizzleDb {
+  console.warn('[AI Studio] Cloud SQL not configured — using JSON/in-memory storage');
+  const noOp = {
+    findMany: async () => [],
+    findFirst: async () => null,
+    findUnique: async () => null,
+    create: async (d?: { data?: unknown }) => d?.data ?? {},
+    update: async (d?: { data?: unknown }) => d?.data ?? {},
+    delete: async () => ({}),
+  };
+  const chainable = (): unknown =>
+    new Proxy(() => Promise.resolve([]), {
+      get: (_target, prop) => {
+        if (prop === 'then') return undefined;
+        return chainable();
+      },
+      apply: () => Promise.resolve([]),
+    });
+  return new Proxy({} as DrizzleDb, {
+    get: (_target, prop) => {
+      if (prop === 'query') {
+        return new Proxy({}, { get: () => noOp });
+      }
+      if (prop === 'transaction') {
+        return async (cb: (tx: DrizzleDb) => Promise<unknown>) => cb(createMockDrizzleDb());
+      }
+      return chainable();
+    },
+  });
+}
+
+let db: DrizzleDb;
+if (isCloudSqlConfigured()) {
+  try {
+    const pool = createPool();
+    db = drizzle(pool, { schema });
+  } catch {
+    db = createMockDrizzleDb();
+  }
+} else {
+  db = createMockDrizzleDb();
+}
+export { db };

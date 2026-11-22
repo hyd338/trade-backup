@@ -1,7 +1,15 @@
-import { db } from './index.ts';
+import { db, isCloudSqlConfigured } from './index.ts';
 import { users } from './schema.ts';
 
+const inMemoryUsers = new Map<string, { uid: string; email: string; createdAt: Date }>();
+
 export async function getOrCreateUser(uid: string, email: string) {
+  if (!isCloudSqlConfigured()) {
+    const existing = inMemoryUsers.get(uid);
+    const record = { uid, email, createdAt: existing?.createdAt ?? new Date() };
+    inMemoryUsers.set(uid, record);
+    return record;
+  }
   try {
     const result = await db
       .insert(users)
@@ -25,6 +33,9 @@ export async function getOrCreateUser(uid: string, email: string) {
 }
 
 export async function getUsers() {
+  if (!isCloudSqlConfigured()) {
+    return Array.from(inMemoryUsers.values());
+  }
   try {
     return await db.select().from(users);
   } catch (error) {
