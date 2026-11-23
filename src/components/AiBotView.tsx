@@ -110,10 +110,14 @@ export const AiBotView: React.FC<AiBotViewProps> = ({
   }, []);
 
   useEffect(() => {
-    if (fixedInvestments.length > 0 && !fixedInvestments.some((f) => f.id === selectedContractId)) {
+    if (fixedInvestments.length === 0) {
+      if (selectedContractId) setSelectedContractId('');
+      if (selectedDayFilter !== null) setSelectedDayFilter(null);
+      if (botPage !== 1) setBotPage(1);
+    } else if (!fixedInvestments.some((f) => f.id === selectedContractId)) {
       setSelectedContractId(fixedInvestments[0].id);
     }
-  }, [fixedInvestments, selectedContractId]);
+  }, [fixedInvestments, selectedContractId, selectedDayFilter, botPage]);
 
   const adminDeductionPct = adminConfig?.adminDeductionEnabled
     ? adminConfig.adminDeductionPct

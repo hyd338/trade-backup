@@ -4204,9 +4204,9 @@ function syncAllNetworkMetrics(db: DatabaseSchema): boolean {
         .toFixed(2)
     );
 
-    if (liveDirectCount !== (owner.state.networkStats.directReferrals || 0)) {
+    if (liveDirectCount !== (owner.state.networkStats.directReferrals || 0) || (owner.state.invitedCount || 0) !== liveDirectCount) {
       owner.state.networkStats.directReferrals = liveDirectCount;
-      owner.state.invitedCount = Math.max(owner.state.invitedCount || 0, liveDirectCount);
+      owner.state.invitedCount = liveDirectCount;
       changed = true;
     }
     if (owner.state.networkStats.strongLegVolumeUsdt !== liveStrongVol) {
@@ -6771,7 +6771,7 @@ export async function resetMemberAccountData(params: {
     botExecutionCooldowns.delete(record.id);
     syncAllNetworkMetrics(db);
     await persistDb(db);
-    invalidateAdminSnapshotCache('member_data_reset');
+    bumpStoreRevision([record.id], 'member_data_reset');
 
     return {
       state: hydrateUserState(record.state),

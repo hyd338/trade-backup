@@ -344,6 +344,14 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
       } else {
         await onRefresh();
       }
+      if (adminDataResetMode === 'COMPLETE_PLATFORM_RESET') {
+        setActiveLookupUid('');
+        setUidLookupInput('');
+        setLookupError(null);
+        setInspectedKycUser(null);
+        setKycDocsCache({});
+        setUsersPage(1);
+      }
       setAdminDataResetKey('');
       setAdminDataResetConfirm('');
       setAdminDataResetUid('');
@@ -2784,7 +2792,7 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                   3. Complete Platform Reset
                 </div>
                 <p className="text-[11px] text-[#848E9C] mt-1">
-                  Wipes ALL member accounts, trades, Smart Yield cycles, transactions &amp; cases; resets TE-ADMIN-0001 to genesis.
+                  Wipes ALL member accounts, Spot &amp; AI Trade Engine Bot orders/configs, Smart Yield cycles, transactions &amp; cases; resets TE-ADMIN-0001 to genesis.
                 </p>
               </button>
             </div>

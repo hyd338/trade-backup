@@ -2187,7 +2187,11 @@ export default function App() {
             onTabChange={handleAdminTabChange}
             onOpenMemberPanel={() => navigateTo('dashboard')}
             onRefresh={(rootUid) => loadAdminOverview(rootUid)}
-            onSnapshotUpdated={(nextSnap) => setAdminSnapshot(nextSnap)}
+            onSnapshotUpdated={(nextSnap) => {
+              setAdminSnapshot(nextSnap);
+              loadUserState().catch(() => undefined);
+              loadMemberReferralTree({ silent: true }).catch(() => undefined);
+            }}
             onManageUser={handleAdminManageUser}
             onForceSettleYield={handleAdminForceSettleYield}
             onSaveGlobalPlan={handleAdminSaveGlobalPlan}
