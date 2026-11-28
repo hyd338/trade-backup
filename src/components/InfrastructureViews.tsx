@@ -1352,7 +1352,7 @@ export const KycView: React.FC<{
                 Refer Partners via UID &amp; Unlock 12-Level Rewards
               </h2>
               <p className="text-xs text-[#848E9C] mt-1">
-                Share your unique Trade Engine Referral UID or promotion link. Every referral who registers links directly into your 12-Level ROI-on-ROI tree and earns instant USDT promotion rewards.
+                Share your unique Trade Engine Referral UID or referral link. Every referral who registers links directly into your 12-Level ROI-on-ROI tree and generates commissions on active investments.
               </p>
             </div>
           </div>
@@ -1421,8 +1421,8 @@ export const KycView: React.FC<{
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#2B3139] text-xs font-mono tabular-nums">
           <div className="p-3 rounded-xl bg-[#0B0E11] border border-[#2B3139]">
-            <div className="text-[11px] font-sans text-[#848E9C]">Promotion Bonus</div>
-            <div className="text-sm font-bold text-[#0ECB81] mt-0.5">+10.00 USDT / Referral</div>
+            <div className="text-[11px] font-sans text-[#848E9C]">Level 1 Yield Share</div>
+            <div className="text-sm font-bold text-[#0ECB81] mt-0.5">20% ROI-on-ROI</div>
           </div>
           <div className="p-3 rounded-xl bg-[#0B0E11] border border-[#2B3139]">
             <div className="text-[11px] font-sans text-[#848E9C]">Levels Opened</div>
@@ -1770,7 +1770,7 @@ export const InviteFriendsView: React.FC<{
           <div>
             <h1 className="text-2xl font-bold text-[#EAECEF]">Referral UID &amp; Referral Link Table</h1>
             <p className="text-sm text-[#848E9C]">
-              Share your Referral UID or Referral Promotion Link to earn +10.00 USDT promotion bonus per direct signup plus 12-level ROI-on-ROI rewards.
+              Share your Referral UID or Referral Link to build your 12-level network and earn ROI-on-ROI rewards when referrals invest in Wealth Plans.
             </p>
           </div>
         </div>
@@ -1795,7 +1795,7 @@ export const InviteFriendsView: React.FC<{
           <div className="text-2xl font-extrabold font-mono text-[#F0B90B] mt-1">
             {unlockedLevels} / 12 Levels
           </div>
-          <div className="text-[11px] text-[#848E9C] mt-0.5">+10.00 USDT / Direct Referral</div>
+          <div className="text-[11px] text-[#848E9C] mt-0.5">20% L1 Yield Share on Investments</div>
         </div>
         <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
           <div className="text-xs text-[#848E9C]">Direct Referred Users</div>
@@ -1805,7 +1805,7 @@ export const InviteFriendsView: React.FC<{
           </div>
         </div>
         <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
-          <div className="text-xs text-[#848E9C]">Total Commission &amp; Promo</div>
+          <div className="text-xs text-[#848E9C]">Total Referral Commissions</div>
           <div className="text-2xl font-extrabold font-mono text-[#0ECB81] mt-1">
             {referralEarningsUsd.toFixed(2)} USDT
           </div>
@@ -1891,7 +1891,7 @@ export const InviteFriendsView: React.FC<{
               Your Member ID (<strong className="font-mono text-[#F0B90B]">{user.tradeEngineUid}</strong>) and downline IDs placed across Levels 1–12.
             </p>
           </div>
-          <span className="text-xs font-mono font-bold text-[#0ECB81]">+10.00 USDT Promo / Direct Signup</span>
+          <span className="text-xs font-mono font-bold text-[#0ECB81]">Commissions Credit on Real Investments Only</span>
         </div>
 
         <div className="overflow-x-auto">

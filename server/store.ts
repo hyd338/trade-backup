@@ -970,28 +970,28 @@ function createInitialUserState(user: UserProfile): TradingState {
     {
       id: 'rew-1',
       title: 'Trade Engine Welcome Bonus',
-      description: 'Claim 50.00 USDT directly into your Spot Wallet for activating your unique Trade Engine UID.',
+      description: 'Claim 50.00 USDT bonus after completing at least 100.00 USDT in verified BEP20 deposits.',
       rewardUsd: 50,
       type: 'Welcome Bonus',
-      requirement: 'Account Registered',
+      requirement: 'Verified BEP20 Deposit (>= 100 USDT)',
       claimed: false,
     },
     {
       id: 'rew-2',
       title: 'Spot Fee Cashback Voucher',
-      description: '100% maker/taker fee rebate credit worth 25.00 USDT.',
+      description: '100% maker/taker fee rebate credit worth 25.00 USDT (requires verified USDT deposit).',
       rewardUsd: 25,
       type: 'Fee Rebate',
-      requirement: 'Execute 5+ Spot or AI Orders',
+      requirement: 'Verified Deposit + 5+ Spot/AI Orders',
       claimed: false,
     },
     {
       id: 'rew-3',
       title: 'Multi-Pair AI Bot Milestone',
-      description: '75.00 USDT reward for running automated AI trading across 5+ crypto pairs.',
+      description: '75.00 USDT reward for running automated AI trading across 5+ pairs on deposited capital.',
       rewardUsd: 75,
       type: 'USDT Voucher',
-      requirement: 'Active Multi-Pair AI Bot',
+      requirement: 'Verified Deposit + Active Multi-Pair AI Bot',
       claimed: false,
     },
   ];
@@ -1142,6 +1142,79 @@ function hydrateUserState(state: TradingState): TradingState {
   if (!Array.isArray(state.walletTransactions)) state.walletTransactions = [];
   if (!Array.isArray(state.orders)) state.orders = [];
   if (!Array.isArray(state.levelCommissions)) state.levelCommissions = [];
+
+  // Reconcile & strip any legacy unbacked REFERRAL_PROMO (+10 USDT signup bonus) digital credits
+  const promoTxs = state.walletTransactions.filter((tx) => tx.gateway === 'REFERRAL_PROMO');
+  if (promoTxs.length > 0) {
+    const promoTotal = Number(
+      promoTxs
+        .filter((tx) => tx.status === 'COMPLETED')
+        .reduce((sum, tx) => sum + (Number(tx.netAmount ?? tx.amount) || 0), 0)
+        .toFixed(4)
+    );
+    state.walletTransactions = state.walletTransactions.filter(
+      (tx) => tx.gateway !== 'REFERRAL_PROMO'
+    );
+    if (promoTotal > 0) {
+      const usdt = state.wallets.find((w) => w.asset === 'USDT');
+      if (usdt) {
+        usdt.free = Math.max(0, Number((usdt.free - promoTotal).toFixed(4)));
+      }
+      state.referralEarningsUsd = Math.max(
+        0,
+        Number(((state.referralEarningsUsd || 0) - promoTotal).toFixed(2))
+      );
+    }
+  }
+
+  // Reconcile unbacked REWARD_HUB digital credits if user has zero real USDT deposits
+  const totalRealDepositedUsdt = state.walletTransactions
+    .filter(
+      (tx) =>
+        tx.action === 'DEPOSIT' &&
+        tx.asset === 'USDT' &&
+        tx.status === 'COMPLETED' &&
+        (tx.gateway === 'USDT_BEP20_ONCHAIN' ||
+          tx.gateway === 'ONCHAIN_BEP20_YIELD_INVESTMENT' ||
+          tx.gateway === 'SUPER_ADMIN_BACKOFFICE' ||
+          Boolean(tx.onChainVerified))
+    )
+    .reduce((sum, tx) => sum + (Number(tx.netAmount ?? tx.amount) || 0), 0);
+
+  if (totalRealDepositedUsdt <= 0) {
+    const unbackedRewardTxs = state.walletTransactions.filter(
+      (tx) => tx.gateway === 'REWARD_HUB'
+    );
+    if (unbackedRewardTxs.length > 0) {
+      const rewardTotal = Number(
+        unbackedRewardTxs
+          .filter((tx) => tx.status === 'COMPLETED')
+          .reduce((sum, tx) => sum + (Number(tx.netAmount ?? tx.amount) || 0), 0)
+          .toFixed(4)
+      );
+      state.walletTransactions = state.walletTransactions.filter(
+        (tx) => tx.gateway !== 'REWARD_HUB'
+      );
+      if (rewardTotal > 0) {
+        const usdt = state.wallets.find((w) => w.asset === 'USDT');
+        if (usdt) {
+          usdt.free = Math.max(0, Number((usdt.free - rewardTotal).toFixed(4)));
+        }
+      }
+      for (const r of state.rewards || []) {
+        r.claimed = false;
+      }
+    }
+  }
+
+  if (Array.isArray(state.rewards)) {
+    const rew1 = state.rewards.find((r) => r.id === 'rew-1');
+    if (rew1 && !rew1.claimed && rew1.requirement === 'Account Registered') {
+      rew1.requirement = 'Verified BEP20 Deposit (>= 100 USDT)';
+      rew1.description =
+        'Claim 50.00 USDT bonus after completing at least 100.00 USDT in verified BEP20 deposits.';
+    }
+  }
 
   if (!state.businessPlanAdmin) {
     state.businessPlanAdmin = {
@@ -1880,33 +1953,6 @@ export async function registerPublicUser(params: {
       resolvedSponsor.state.invitedCount = (resolvedSponsor.state.invitedCount || 0) + 1;
       resolvedSponsor.state.networkStats.directReferrals =
         (resolvedSponsor.state.networkStats.directReferrals || 0) + 1;
-    }
-
-    // Reward sponsor promotion when user joins via explicit Referral UID / Referral Link
-    if (sponsor) {
-      const promoBonusUsdt = 10;
-      const sponsorUsdt = sponsor.state.wallets.find((w) => w.asset === 'USDT');
-      if (sponsorUsdt) {
-        sponsorUsdt.free = Number((sponsorUsdt.free + promoBonusUsdt).toFixed(4));
-      }
-      sponsor.state.referralEarningsUsd = Number(
-        ((sponsor.state.referralEarningsUsd || 0) + promoBonusUsdt).toFixed(2)
-      );
-      sponsor.state.walletTransactions.unshift({
-        id: `wtx-${crypto.randomUUID()}`,
-        txNumber: generateOrderNumber('REF'),
-        action: 'DEPOSIT',
-        gateway: 'REFERRAL_PROMO',
-        asset: 'USDT',
-        networkOrMethod: `Referral UID Promotion (${tradeEngineUid})`,
-        amount: promoBonusUsdt,
-        fee: 0,
-        netAmount: promoBonusUsdt,
-        destinationAddress: sponsor.state.user.tradeEngineUid,
-        txHashOrRef: tradeEngineUid,
-        status: 'COMPLETED',
-        createdAt: new Date().toISOString(),
-      });
     }
 
     const createdRecord = db.usersByEmail[cleanEmail];
@@ -3907,6 +3953,25 @@ export async function claimReward(userId: string, rewardId: string): Promise<{ s
     const reward = state.rewards.find((r) => r.id === rewardId);
     if (!reward) return { error: 'Reward not found.' };
     if (reward.claimed) return { error: 'Reward already claimed.' };
+
+    const verifiedDepositedUsdt = state.walletTransactions
+      .filter(
+        (tx) =>
+          tx.action === 'DEPOSIT' &&
+          tx.asset === 'USDT' &&
+          tx.status === 'COMPLETED' &&
+          (tx.gateway === 'USDT_BEP20_ONCHAIN' ||
+            tx.gateway === 'ONCHAIN_BEP20_YIELD_INVESTMENT' ||
+            tx.gateway === 'SUPER_ADMIN_BACKOFFICE' ||
+            Boolean(tx.onChainVerified))
+      )
+      .reduce((sum, tx) => sum + (Number(tx.netAmount ?? tx.amount) || 0), 0);
+
+    if (verifiedDepositedUsdt < 100) {
+      return {
+        error: `Real verified BEP20 USDT deposit of at least 100.00 USDT is required before claiming USDT rewards (current verified deposits: ${verifiedDepositedUsdt.toFixed(2)} USDT).`,
+      };
+    }
 
     const filledOrdersCount = state.orders.filter((o) => o.status === 'FILLED').length;
     const aiBotOrdersCount = state.orders.filter(

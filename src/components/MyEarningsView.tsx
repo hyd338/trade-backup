@@ -884,7 +884,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
 
           <div className="rounded-xl bg-[#181A20] border border-[#0ECB81]/40 p-3 sm:p-4">
             <div className="font-sans text-[10px] sm:text-xs font-semibold text-[#848E9C]">
-              Direct Promo &amp; L1 (20%) ROI-on-ROI
+              Direct L1 (20%) ROI-on-ROI
             </div>
             <div className="text-xl sm:text-2xl font-extrabold text-[#0ECB81] mt-1">
               +{(promoReferralTxTotal + directSummary.estLevel1RoiUsdt).toLocaleString(undefined, {
@@ -893,7 +893,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
               USDT
             </div>
             <div className="text-[10px] sm:text-[11px] text-[#848E9C] mt-1">
-              Promo: <strong className="text-[#F0B90B]">{promoReferralTxTotal.toFixed(2)}</strong> · L1 ROI:{' '}
+              L1 ROI Share:{' '}
               <strong className="text-[#0ECB81]">{directSummary.estLevel1RoiUsdt.toFixed(2)} USDT</strong>
             </div>
           </div>
@@ -1139,7 +1139,7 @@ export const MyEarningsView: React.FC<MyEarningsViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-3 text-[10px] sm:text-xs font-mono">
             <div className="px-2 py-1 sm:px-3 sm:py-1.5 rounded-md sm:rounded-lg bg-[#0B0E11] border border-[#2B3139]">
-              Credited Level &amp; Promo: <strong className="text-[#0ECB81]">{recordedLevelCommissionUsdt.toFixed(2)} USDT</strong>
+              Credited Level Commissions: <strong className="text-[#0ECB81]">{recordedLevelCommissionUsdt.toFixed(2)} USDT</strong>
             </div>
             {promoReferralTxTotal > 0 && (
               <div className="px-2 py-1 sm:px-3 sm:py-1.5 rounded-md sm:rounded-lg bg-[#0B0E11] border border-[#2B3139]">

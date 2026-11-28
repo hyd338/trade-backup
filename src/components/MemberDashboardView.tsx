@@ -538,7 +538,7 @@ export const MemberDashboardView: React.FC<MemberDashboardViewProps> = ({
               <div>
                 <h2 className="text-base font-bold text-[#EAECEF]">Your Referral Link &amp; UID</h2>
                 <p className="text-xs text-[#848E9C] mt-0.5">
-                  Share your link to build your 12-level network and earn +10.00 USDT promotion bonus per direct referral.
+                  Share your link to build your 12-level network and earn ROI-on-ROI commissions when referrals invest.
                 </p>
               </div>
             </div>
