@@ -2324,7 +2324,7 @@ async function startServer() {
       '/assets',
       express.static(distAssetsDir, { maxAge: '1y', immutable: true })
     );
-    app.use(express.static(distDir, { maxAge: '1h' }));
+    app.use(express.static(distDir, { maxAge: '1h', index: false }));
     app.get('*', (req, res) => {
       if (indexHtmlCache.raw) {
         const acceptEncoding = String(req.headers['accept-encoding'] || '');
