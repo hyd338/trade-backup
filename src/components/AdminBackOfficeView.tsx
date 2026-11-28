@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowRight,
   Award,
+  Ban,
   Bot,
   Calendar,
   Check,
@@ -31,6 +32,7 @@ import {
   Terminal,
   Ticket,
   Trash2,
+  Unlock,
   Users,
   Wallet,
   X,
@@ -60,7 +62,14 @@ interface AdminBackOfficeViewProps {
   onSnapshotUpdated?: (snapshot: AdminBackOfficeSnapshot) => void;
   onManageUser: (payload: {
     targetUserId: string;
-    action: 'APPROVE_KYC' | 'REJECT_KYC' | 'CREDIT_USDT' | 'DEBIT_USDT' | 'SET_PASSWORD';
+    action:
+      | 'APPROVE_KYC'
+      | 'REJECT_KYC'
+      | 'CREDIT_USDT'
+      | 'DEBIT_USDT'
+      | 'SET_PASSWORD'
+      | 'BLOCK_USER'
+      | 'UNBLOCK_USER';
     amount?: number;
     reason?: string;
     newPassword?: string;
@@ -138,6 +147,9 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
   const [userSearch, setUserSearch] = useState('');
   const [userSearchMode, setUserSearchMode] = useState<'uid' | 'all'>('uid');
   const [kycOnlyFilter, setKycOnlyFilter] = useState(false);
+  const [blockedOnlyFilter, setBlockedOnlyFilter] = useState(false);
+  const [blockModalUser, setBlockModalUser] = useState<AdminUserSummary | null>(null);
+  const [blockReasonInput, setBlockReasonInput] = useState('');
   const [uidLookupInput, setUidLookupInput] = useState('');
   const [uidLookupMode, setUidLookupMode] = useState<'uid' | 'contact'>('uid');
   const [activeLookupUid, setActiveLookupUid] = useState<string>('');
@@ -378,7 +390,7 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
 
   useEffect(() => {
     setUsersPage(1);
-  }, [userSearch, userSearchMode, kycOnlyFilter]);
+  }, [userSearch, userSearchMode, kycOnlyFilter, blockedOnlyFilter]);
 
   useEffect(() => {
     if (!inspectedKycUser) return;
@@ -427,6 +439,9 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
       if (kycOnlyFilter && u.kycStatus !== 'PENDING' && !hasAnyDoc) {
         return false;
       }
+      if (blockedOnlyFilter && !u.isBlocked) {
+        return false;
+      }
       if (!q) return true;
       if (userSearchMode === 'uid') {
         const uidUpper = u.uid.toUpperCase();
@@ -443,7 +458,7 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
         (u.mobileNumber || '').toLowerCase().includes(q)
       );
     });
-  }, [snapshot, kycOnlyFilter, userSearch, userSearchMode]);
+  }, [snapshot, kycOnlyFilter, blockedOnlyFilter, userSearch, userSearchMode]);
 
   const totalUsersPages = Math.max(1, Math.ceil(filteredDirectoryUsers.length / USERS_PER_PAGE));
   const safeUsersPage = Math.min(usersPage, totalUsersPages);
@@ -505,7 +520,14 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
 
   const runUserAction = async (
     targetUserId: string,
-    action: 'APPROVE_KYC' | 'REJECT_KYC' | 'CREDIT_USDT' | 'DEBIT_USDT' | 'SET_PASSWORD',
+    action:
+      | 'APPROVE_KYC'
+      | 'REJECT_KYC'
+      | 'CREDIT_USDT'
+      | 'DEBIT_USDT'
+      | 'SET_PASSWORD'
+      | 'BLOCK_USER'
+      | 'UNBLOCK_USER',
     amount?: number,
     reason?: string,
     newPassword?: string
@@ -519,6 +541,10 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
         text:
           action === 'SET_PASSWORD'
             ? 'Member password reset successfully. Active member sessions have been invalidated.'
+            : action === 'BLOCK_USER'
+            ? 'Account blocked successfully. All transactions, deposits, withdrawals, and Wealth Plan auto-withdrawals are now disabled for this ID.'
+            : action === 'UNBLOCK_USER'
+            ? 'Account unblocked successfully. Transactions, deposits, withdrawals, and Wealth Plan operations are restored.'
             : `Admin action (${action}) applied successfully.`,
       });
       if (action === 'SET_PASSWORD') {
@@ -527,6 +553,10 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
         setModalNewPassword('');
         setModalConfirmPassword('');
         setModalPasswordError(null);
+      }
+      if (action === 'BLOCK_USER' || action === 'UNBLOCK_USER') {
+        setBlockModalUser(null);
+        setBlockReasonInput('');
       }
       if (inspectedKycUser && inspectedKycUser.userId === targetUserId) {
         setInspectedKycUser(null);
@@ -587,6 +617,7 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
         'Mobile Number': u.fullMobile || u.mobileNumber || '—',
         'Sponsor UID': u.referredByUid || 'Direct Root',
         Role: u.role,
+        'Account Status': u.isBlocked ? 'BLOCKED' : 'ACTIVE',
         'KYC Status': u.kycStatus,
         'Self Investment (USDT)': Number(u.selfInvestmentUsdt.toFixed(2)),
         'Direct Referrals': u.directReferrals,
@@ -761,7 +792,12 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
         <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
           <div className="text-[11px] font-sans text-[#848E9C]">Registered Users</div>
           <div className="text-xl font-extrabold text-[#EAECEF] mt-1">{metrics.totalUsers}</div>
-          <div className="text-[11px] text-[#0ECB81] mt-0.5">{metrics.verifiedKycUsers} KYC Verified</div>
+          <div className="text-[11px] text-[#0ECB81] mt-0.5 flex flex-wrap items-center gap-1.5">
+            <span>{metrics.verifiedKycUsers} KYC Verified</span>
+            {(metrics.blockedUsers ?? 0) > 0 && (
+              <span className="text-[#F6465D] font-bold">· {metrics.blockedUsers} Blocked</span>
+            )}
+          </div>
         </div>
         <div className="bg-[#181A20] border border-[#2B3139] rounded-xl p-4">
           <div className="text-[11px] font-sans text-[#848E9C]">Platform USDT Liquidity</div>
@@ -957,13 +993,27 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
       {tab === 'member_lookup' && inspectedMember && (
         <div className="space-y-5">
           {/* Member Identity Banner */}
-          <div className="bg-[#181A20] border border-[#F0B90B]/35 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div
+            className={`bg-[#181A20] border rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+              inspectedMember.isBlocked ? 'border-[#F6465D]/60' : 'border-[#F0B90B]/35'
+            }`}
+          >
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                 <span className="px-2 py-0.5 rounded bg-[#F0B90B]/15 text-[#F0B90B] font-bold">
                   UID: {inspectedMember.uid}
                 </span>
                 <span className="text-[#0ECB81] font-bold">{inspectedMember.role}</span>
+                {inspectedMember.isBlocked ? (
+                  <span className="px-2 py-0.5 rounded bg-[#F6465D]/20 text-[#F6465D] font-extrabold inline-flex items-center gap-1">
+                    <Ban className="w-3 h-3" />
+                    BLOCKED
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded bg-[#0ECB81]/15 text-[#0ECB81] font-bold">
+                    ACTIVE
+                  </span>
+                )}
                 <span className="text-[#474D57]">·</span>
                 <span className="text-[#848E9C]">Joined {formatDateTime(inspectedMember.createdAt)}</span>
               </div>
@@ -979,9 +1029,45 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                   </>
                 )}
               </div>
+              {inspectedMember.isBlocked && (
+                <div className="text-[11px] font-mono text-[#F6465D] pt-1">
+                  Account Blocked{inspectedMember.blockedAt ? ` on ${formatDateTime(inspectedMember.blockedAt)}` : ''}
+                  {inspectedMember.blockedReason ? ` — ${inspectedMember.blockedReason}` : ''}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {inspectedMember.role !== 'SUPER_ADMIN' && (
+                inspectedMember.isBlocked ? (
+                  <button
+                    type="button"
+                    disabled={busyKey === `${inspectedMember.userId}:UNBLOCK_USER`}
+                    onClick={() => runUserAction(inspectedMember.userId, 'UNBLOCK_USER')}
+                    className="h-9 px-3.5 rounded-xl bg-[#0ECB81] hover:bg-[#0ECB81]/90 disabled:opacity-50 text-xs font-extrabold text-[#0B0E11] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Unlock className="w-4 h-4" />
+                    <span>
+                      {busyKey === `${inspectedMember.userId}:UNBLOCK_USER`
+                        ? 'Unblocking...'
+                        : 'Unblock Account'}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyKey === `${inspectedMember.userId}:BLOCK_USER`}
+                    onClick={() => {
+                      setBlockModalUser(inspectedMember);
+                      setBlockReasonInput('');
+                    }}
+                    className="h-9 px-3.5 rounded-xl bg-[#F6465D] hover:bg-[#F6465D]/90 disabled:opacity-50 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Ban className="w-4 h-4" />
+                    <span>Block Account</span>
+                  </button>
+                )
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1170,25 +1256,30 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                 />
                 <button
                   type="button"
-                  disabled={busyKey === `${inspectedMember.userId}:CREDIT_USDT`}
+                  disabled={inspectedMember.isBlocked || busyKey === `${inspectedMember.userId}:CREDIT_USDT`}
                   onClick={() =>
                     runUserAction(inspectedMember.userId, 'CREDIT_USDT', Number(dossierUsdtAmount) || 0)
                   }
-                  className="h-8 px-2.5 rounded-lg bg-[#0ECB81] text-[#0B0E11] text-[11px] font-bold"
+                  className="h-8 px-2.5 rounded-lg bg-[#0ECB81] disabled:opacity-40 text-[#0B0E11] text-[11px] font-bold"
                 >
                   +Credit
                 </button>
                 <button
                   type="button"
-                  disabled={busyKey === `${inspectedMember.userId}:DEBIT_USDT`}
+                  disabled={inspectedMember.isBlocked || busyKey === `${inspectedMember.userId}:DEBIT_USDT`}
                   onClick={() =>
                     runUserAction(inspectedMember.userId, 'DEBIT_USDT', Number(dossierUsdtAmount) || 0)
                   }
-                  className="h-8 px-2.5 rounded-lg bg-[#F6465D]/20 text-[#F6465D] text-[11px] font-bold"
+                  className="h-8 px-2.5 rounded-lg bg-[#F6465D]/20 disabled:opacity-40 text-[#F6465D] text-[11px] font-bold"
                 >
                   -Debit
                 </button>
               </div>
+              {inspectedMember.isBlocked && (
+                <div className="text-[10px] text-[#F6465D] font-mono">
+                  Account blocked — deposits, withdrawals &amp; adjustments disabled.
+                </div>
+              )}
             </div>
 
             {/* 6. Number of Direct Referrals */}
@@ -2055,6 +2146,20 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setBlockedOnlyFilter((prev) => !prev)}
+                className={`h-9 px-3 rounded-lg text-xs font-bold border transition-colors inline-flex items-center gap-1.5 ${
+                  blockedOnlyFilter
+                    ? 'bg-[#F6465D] border-[#F6465D] text-white'
+                    : 'bg-[#0B0E11] border-[#2B3139] text-[#F6465D]'
+                }`}
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>
+                  Blocked ({snapshot.users.filter((u) => Boolean(u.isBlocked)).length})
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setKycOnlyFilter((prev) => !prev)}
                 className={`h-9 px-3 rounded-lg text-xs font-bold border transition-colors ${
                   kycOnlyFilter
@@ -2148,10 +2253,16 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                   return (
                     <tr key={u.userId} className="hover:bg-[#2B3139]/25">
                       <td className="px-4 py-3 font-sans">
-                        <div className="font-bold text-[#EAECEF]">
-                          {u.fullName}{' '}
+                        <div className="font-bold text-[#EAECEF] flex flex-wrap items-center gap-1.5">
+                          <span>{u.fullName}</span>
                           {u.role === 'SUPER_ADMIN' && (
                             <span className="text-[10px] font-mono text-[#F0B90B]">[SUPER ADMIN]</span>
+                          )}
+                          {u.isBlocked && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#F6465D]/20 text-[#F6465D] text-[10px] font-mono font-extrabold inline-flex items-center gap-0.5">
+                              <Ban className="w-2.5 h-2.5" />
+                              BLOCKED
+                            </span>
                           )}
                         </div>
                         <div className="text-[11px] font-mono text-[#0ECB81]">
@@ -2259,6 +2370,34 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                             A–Z
                           </button>
                           {u.role !== 'SUPER_ADMIN' && (
+                            u.isBlocked ? (
+                              <button
+                                type="button"
+                                disabled={busyKey === `${u.userId}:UNBLOCK_USER`}
+                                onClick={() => runUserAction(u.userId, 'UNBLOCK_USER')}
+                                className="px-2 py-1 rounded bg-[#0ECB81] hover:bg-[#0ECB81]/90 disabled:opacity-50 text-[#0B0E11] font-sans font-extrabold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                                title={`Unblock account ${u.uid}`}
+                              >
+                                <Unlock className="w-3 h-3" />
+                                <span>Unblock</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyKey === `${u.userId}:BLOCK_USER`}
+                                onClick={() => {
+                                  setBlockModalUser(u);
+                                  setBlockReasonInput('');
+                                }}
+                                className="px-2 py-1 rounded bg-[#F6465D]/20 hover:bg-[#F6465D]/35 border border-[#F6465D]/40 text-[#F6465D] font-sans font-extrabold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                                title={`Block account ${u.uid}`}
+                              >
+                                <Ban className="w-3 h-3" />
+                                <span>Block</span>
+                              </button>
+                            )
+                          )}
+                          {u.role !== 'SUPER_ADMIN' && (
                             <button
                               type="button"
                               onClick={() => openResetPasswordModal(u)}
@@ -2294,18 +2433,20 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                           <input
                             type="number"
                             min={1}
+                            disabled={Boolean(u.isBlocked)}
                             value={amtStr}
                             onChange={(e) =>
                               setCreditAmounts((prev) => ({ ...prev, [u.userId]: e.target.value }))
                             }
                             aria-label={`USDT adjustment for ${u.fullName}`}
-                            className="w-20 h-7 px-2 rounded bg-[#0B0E11] border border-[#2B3139] text-xs text-[#EAECEF] outline-none"
+                            className="w-20 h-7 px-2 rounded bg-[#0B0E11] border border-[#2B3139] disabled:opacity-40 text-xs text-[#EAECEF] outline-none"
                           />
                           <button
                             type="button"
-                            disabled={busyKey === `${u.userId}:CREDIT_USDT`}
+                            disabled={Boolean(u.isBlocked) || busyKey === `${u.userId}:CREDIT_USDT`}
                             onClick={() => runUserAction(u.userId, 'CREDIT_USDT', amtNum)}
-                            className="px-2 py-1 rounded bg-[#F0B90B] hover:bg-[#FCD535] text-[#0B0E11] font-sans font-bold"
+                            title={u.isBlocked ? 'Unblock account before crediting USDT' : 'Credit USDT'}
+                            className="px-2 py-1 rounded bg-[#F0B90B] hover:bg-[#FCD535] disabled:opacity-40 text-[#0B0E11] font-sans font-bold"
                           >
                             +USDT
                           </button>
@@ -3425,6 +3566,99 @@ export const AdminBackOfficeView: React.FC<AdminBackOfficeViewProps> = ({
                 {busyKey === `${resetPasswordUser.userId}:SET_PASSWORD`
                   ? 'Resetting Password...'
                   : 'Reset Member Password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Block Member Account Confirmation Modal */}
+      {blockModalUser && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setBlockModalUser(null)}
+        >
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await runUserAction(
+                blockModalUser.userId,
+                'BLOCK_USER',
+                undefined,
+                blockReasonInput.trim() || undefined
+              );
+            }}
+            className="w-full max-w-md bg-[#181A20] border border-[#F6465D]/45 rounded-2xl p-5 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-mono font-bold text-[#F6465D] uppercase">
+                  <Ban className="w-3.5 h-3.5" />
+                  <span>Block Member Account</span>
+                </div>
+                <h3 className="text-base font-extrabold text-[#EAECEF] mt-0.5">
+                  {blockModalUser.fullName}
+                </h3>
+                <div className="text-xs font-mono text-[#848E9C]">
+                  UID: <span className="text-[#F0B90B] font-bold">{blockModalUser.uid}</span> ·{' '}
+                  {blockModalUser.email}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBlockModalUser(null)}
+                className="p-1.5 rounded-lg text-[#848E9C] hover:text-[#EAECEF] hover:bg-[#2B3139]"
+                aria-label="Close block account modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-[#F6465D]/10 border border-[#F6465D]/30 text-xs text-[#EAECEF] space-y-1">
+              <div className="font-bold text-[#F6465D]">
+                Blocking this ID immediately enforces:
+              </div>
+              <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-[#EAECEF]/90">
+                <li>All transactions, spot/futures/options/P2P trades, and AI Bot execution are blocked.</li>
+                <li>All deposits and withdrawals (including on-chain BEP20 &amp; admin USDT adjustments) are disabled.</li>
+                <li>All Wealth Plan auto-withdrawals, maturity auto-payouts, and Level ROI auto-payouts are suspended.</li>
+              </ul>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#848E9C] mb-1.5">
+                Block Reason (Optional)
+              </label>
+              <input
+                type="text"
+                value={blockReasonInput}
+                onChange={(e) => setBlockReasonInput(e.target.value)}
+                placeholder="e.g. Compliance review or security hold"
+                maxLength={180}
+                className="w-full h-10 px-3 bg-[#0B0E11] border border-[#2B3139] focus:border-[#F6465D] rounded-lg text-xs text-[#EAECEF] outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#2B3139]">
+              <button
+                type="button"
+                onClick={() => setBlockModalUser(null)}
+                className="h-9 px-3.5 rounded-xl bg-[#2B3139] hover:bg-[#363C46] text-xs font-semibold text-[#EAECEF]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyKey === `${blockModalUser.userId}:BLOCK_USER`}
+                className="h-9 px-4 rounded-xl bg-[#F6465D] hover:bg-[#F6465D]/90 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                <span>
+                  {busyKey === `${blockModalUser.userId}:BLOCK_USER`
+                    ? 'Blocking...'
+                    : 'Confirm Block Account'}
+                </span>
               </button>
             </div>
           </form>

@@ -11,7 +11,7 @@ import type {
  * Maps 56 Days -> 10 Minutes, 28 Days -> 6 Minutes, 14 Days -> 4 Minutes, 7 Days -> 2 Minutes.
  * Set FAST_CYCLE_TEST_MODE = false after testing to restore 56, 28, 14, and 7 days.
  */
-export const FAST_CYCLE_TEST_MODE = true;
+export const FAST_CYCLE_TEST_MODE = false;
 
 export const FAST_TEST_CYCLE_MINUTES: Record<InvestmentCycleDays, number> = {
   56: 10,

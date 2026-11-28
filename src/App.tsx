@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Ban,
   Bot,
   Calculator,
   CheckCircle2,
@@ -637,7 +638,7 @@ export default function App() {
 
   // Automated AI Bot live multi-pair execution loop when enabled
   useEffect(() => {
-    if (!tradingState?.botConfig.enabled) return;
+    if (!tradingState?.botConfig.enabled || tradingState?.user.isBlocked) return;
     const id = setInterval(async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       try {
@@ -647,11 +648,11 @@ export default function App() {
         });
         setTradingState(res.state);
       } catch {
-        // Ignore if balance insufficient or paused
+        // Ignore if balance insufficient, paused, or blocked
       }
     }, 28000);
     return () => clearInterval(id);
-  }, [tradingState?.botConfig.enabled, setTradingState]);
+  }, [tradingState?.botConfig.enabled, tradingState?.user.isBlocked, setTradingState]);
 
   // Live silent auto-refresh for cycle maturity settlements & upline ROI-on-ROI commissions
   useEffect(() => {
@@ -1065,7 +1066,14 @@ export default function App() {
 
   const handleAdminManageUser = async (payload: {
     targetUserId: string;
-    action: 'APPROVE_KYC' | 'REJECT_KYC' | 'CREDIT_USDT' | 'DEBIT_USDT' | 'SET_PASSWORD';
+    action:
+      | 'APPROVE_KYC'
+      | 'REJECT_KYC'
+      | 'CREDIT_USDT'
+      | 'DEBIT_USDT'
+      | 'SET_PASSWORD'
+      | 'BLOCK_USER'
+      | 'UNBLOCK_USER';
     amount?: number;
     reason?: string;
     newPassword?: string;
@@ -1863,6 +1871,30 @@ export default function App() {
             >
               Dismiss
             </button>
+          </div>
+        </div>
+      )}
+
+      {tradingState.user.isBlocked && (
+        <div className="bg-[#F6465D]/15 border-b border-[#F6465D]/40 px-4 sm:px-6 py-3">
+          <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-start gap-2.5 text-[#F6465D]">
+              <Ban className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-extrabold uppercase tracking-wide">Account Blocked:</span>{' '}
+                <span className="text-[#EAECEF]">
+                  All transactions, deposits, withdrawals, trading, and Wealth Plan auto-withdrawals are currently disabled by Super Admin.
+                </span>
+                {tradingState.user.blockedReason && (
+                  <span className="text-[#F6465D] font-mono ml-1.5">
+                    ({tradingState.user.blockedReason})
+                  </span>
+                )}
+              </div>
+            </div>
+            <span className="text-[11px] font-mono text-[#F6465D] font-bold">
+              UID: {tradingState.user.tradeEngineUid}
+            </span>
           </div>
         </div>
       )}

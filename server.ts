@@ -54,6 +54,7 @@ import {
   getPlatformDataResetStatus,
   getStoreRevision,
   getSuperAdminPasswordControlStatus,
+  getUserBlockedError,
   getUserKycDocuments,
   getUserStateById,
   invalidateAdminSnapshotCache,
@@ -170,6 +171,20 @@ async function requireUserId(req: express.Request, res: express.Response): Promi
   const userId = await verifySessionToken(token);
   if (!userId) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return null;
+  }
+  return userId;
+}
+
+async function requireUnblockedUserId(
+  req: express.Request,
+  res: express.Response
+): Promise<string | null> {
+  const userId = await requireUserId(req, res);
+  if (!userId) return null;
+  const blockedError = await getUserBlockedError(userId);
+  if (blockedError) {
+    res.status(403).json({ error: blockedError, accountBlocked: true });
     return null;
   }
   return userId;
@@ -694,7 +709,7 @@ async function startServer() {
 
   app.post('/api/orders/place', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const {
         symbol,
@@ -746,7 +761,7 @@ async function startServer() {
 
   app.post('/api/orders/cancel', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const result = await cancelUserOrder(userId, String(req.body?.orderId ?? ''));
       if ('error' in result) {
@@ -762,7 +777,7 @@ async function startServer() {
 
   app.post('/api/bot/config', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const state = await updateBotConfig(userId, req.body ?? {});
       if (!state) {
@@ -778,7 +793,7 @@ async function startServer() {
 
   app.post('/api/bot/execute', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const preferredSymbol = req.body?.symbol ? String(req.body.symbol) : undefined;
       const result = await executeAiBotCycle(userId, preferredSymbol);
@@ -905,7 +920,7 @@ async function startServer() {
 
   app.post('/api/kyc/wallet/verify', sensitiveActionLimiter, async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { bep20WalletAddress, totpCode } = req.body ?? {};
       const result = await verifyAndSaveKycWallets(userId, {
@@ -926,7 +941,7 @@ async function startServer() {
 
   app.post('/api/rewards/claim', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const result = await claimReward(userId, String(req.body?.rewardId ?? ''));
       if ('error' in result) {
@@ -942,7 +957,7 @@ async function startServer() {
 
   app.post('/api/apikeys/create', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { label, permissions, ipWhitelist } = req.body ?? {};
       const result = await createApiKey(userId, {
@@ -995,7 +1010,7 @@ async function startServer() {
 
   app.post('/api/pool/join', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const state = await joinPricePool(userId);
       if (!state) {
@@ -1012,7 +1027,7 @@ async function startServer() {
   // --- Futures Trading Routes ---
   app.post('/api/futures/settings', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { symbol, leverage, marginMode } = req.body ?? {};
       const state = await updateFuturesSettings(userId, {
@@ -1033,7 +1048,7 @@ async function startServer() {
 
   app.post('/api/futures/order', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const {
         symbol,
@@ -1070,7 +1085,7 @@ async function startServer() {
 
   app.post('/api/futures/close', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { positionId, closePct } = req.body ?? {};
       const result = await closeFuturesPosition(
@@ -1098,7 +1113,7 @@ async function startServer() {
 
   app.post('/api/options/order', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { underlying, expiryDays, strike, kind, side, contracts } = req.body ?? {};
       const result = await placeOptionOrder(userId, {
@@ -1122,7 +1137,7 @@ async function startServer() {
 
   app.post('/api/options/close', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const result = await closeOptionPosition(userId, String(req.body?.positionId ?? ''));
       if ('error' in result) {
@@ -1139,7 +1154,7 @@ async function startServer() {
   // --- P2P Marketplace Routes ---
   app.post('/api/p2p/ads', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { side, asset, fiat, pricePerUnit, availableCrypto, minFiat, maxFiat, paymentMethods, terms } =
         req.body ?? {};
@@ -1167,7 +1182,7 @@ async function startServer() {
 
   app.post('/api/p2p/orders', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { adId, fiatAmount, paymentMethod } = req.body ?? {};
       const result = await createP2POrder(userId, {
@@ -1188,7 +1203,7 @@ async function startServer() {
 
   app.post('/api/p2p/orders/action', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { orderId, action } = req.body ?? {};
       const validAction = action === 'MARK_PAID' || action === 'RELEASE' ? action : 'CANCEL';
@@ -1206,7 +1221,7 @@ async function startServer() {
 
   app.post('/api/wallet/action', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { asset, action, amount, gateway, network, destinationAddress } = req.body ?? {};
       const result = await walletTransfer(userId, {
@@ -1231,7 +1246,7 @@ async function startServer() {
   // Step 2: Real On-Chain BEP20 USDT Deposit Verification & Sender Origin Wallet Capture
   app.post('/api/wallet/verify-bep20-deposit', sensitiveActionLimiter, async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const txHash = String(req.body?.txHash ?? '').trim();
       const result = await verifyAndCreditBep20Deposit(userId, txHash);
@@ -1283,7 +1298,7 @@ async function startServer() {
 
   app.post('/api/business-plan/invest', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { cycleDays, amountUsdt, token } = req.body ?? {};
       if (token !== undefined && String(token).toUpperCase() !== 'USDT') {
@@ -1309,7 +1324,7 @@ async function startServer() {
 
   app.post('/api/business-plan/invest-onchain', sensitiveActionLimiter, async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { cycleDays, txHash } = req.body ?? {};
       const validCycle = cycleDays === 7 || cycleDays === 14 || cycleDays === 28 || cycleDays === 56 ? cycleDays : 56;
@@ -1336,7 +1351,7 @@ async function startServer() {
 
   app.post('/api/business-plan/settle', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { orderId, simulateMaturity } = req.body ?? {};
       const result = await settleFixedInvestment(userId, String(orderId ?? ''), Boolean(simulateMaturity));
@@ -1353,7 +1368,7 @@ async function startServer() {
 
   app.post('/api/business-plan/rank/claim', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const result = await claimRankReward(userId, String(req.body?.rankId ?? ''));
       if ('error' in result) {
@@ -1369,7 +1384,7 @@ async function startServer() {
 
   app.post('/api/business-plan/rank/claim-bonus', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const rankId = String(req.body?.rankId ?? '').trim();
       const rawBonusType = String(req.body?.bonusType ?? 'WEEKLY').trim().toUpperCase();
@@ -1476,7 +1491,9 @@ async function startServer() {
         action === 'CREDIT_USDT' ||
         action === 'DEBIT_USDT' ||
         action === 'REJECT_KYC' ||
-        action === 'SET_PASSWORD'
+        action === 'SET_PASSWORD' ||
+        action === 'BLOCK_USER' ||
+        action === 'UNBLOCK_USER'
           ? action
           : 'APPROVE_KYC';
       const result = await adminManageUser(userId, {
@@ -1746,7 +1763,7 @@ async function startServer() {
 
   app.post('/api/wallet/bep20-payout-wallet', async (req, res) => {
     try {
-      const userId = await requireUserId(req, res);
+      const userId = await requireUnblockedUserId(req, res);
       if (!userId) return;
       const { bep20WalletAddress } = req.body ?? {};
       const result = await updateMemberBep20PayoutWallet(userId, String(bep20WalletAddress ?? ''));

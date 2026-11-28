@@ -1060,9 +1060,39 @@ function roundLivePrice(price: number): number {
   return Number(price.toFixed(8));
 }
 
+export function isUserAccountBlocked(state: TradingState | null | undefined): boolean {
+  if (!state?.user) return false;
+  if (state.user.role === 'SUPER_ADMIN' || state.user.tradeEngineUid === SUPER_ADMIN_UID) {
+    return false;
+  }
+  return Boolean(state.user.isBlocked);
+}
+
+export function getAccountBlockedMessage(state?: TradingState | null): string {
+  const reason = state?.user?.blockedReason?.trim();
+  const base =
+    'Your Trade Engine account is currently BLOCKED by Super Admin. All transactions, deposits, withdrawals, trading, and Wealth Plan auto-withdrawals are suspended.';
+  return reason ? `${base} Reason: ${reason}` : base;
+}
+
+export async function getUserBlockedError(userId: string): Promise<string | null> {
+  const db = await ensureDbLoaded();
+  const email = db.emailById[userId];
+  if (!email || !db.usersByEmail[email]) return null;
+  const state = hydrateUserState(db.usersByEmail[email].state);
+  return isUserAccountBlocked(state) ? getAccountBlockedMessage(state) : null;
+}
+
 function hydrateUserState(state: TradingState): TradingState {
   if (!state.user.role) {
     state.user.role = state.user.tradeEngineUid === SUPER_ADMIN_UID ? 'SUPER_ADMIN' : 'USER';
+  }
+  if (state.user.role === 'SUPER_ADMIN' || state.user.tradeEngineUid === SUPER_ADMIN_UID) {
+    state.user.isBlocked = false;
+    state.user.blockedAt = null;
+    state.user.blockedReason = null;
+  } else if (typeof state.user.isBlocked !== 'boolean') {
+    state.user.isBlocked = false;
   }
   if (!state.wallets.some((w) => w.asset === 'USDC')) {
     state.wallets.splice(1, 0, {
@@ -2376,6 +2406,9 @@ export async function placeUserOrder(
     if (!record) return { error: 'Account not found.' };
 
   const state = hydrateUserState(record.state);
+  if (isUserAccountBlocked(state)) {
+    return { error: getAccountBlockedMessage(state) };
+  }
   const ticker = getTicker(payload.symbol.toUpperCase());
   if (!ticker) return { error: 'Unsupported trading pair.' };
 
@@ -2608,7 +2641,10 @@ export async function cancelUserOrder(userId: string, orderId: string): Promise<
     const db = await ensureDbLoaded();
     const email = db.emailById[userId];
     if (!email) return { error: 'Account not found.' };
-    const state = db.usersByEmail[email].state;
+    const state = hydrateUserState(db.usersByEmail[email].state);
+    if (isUserAccountBlocked(state)) {
+      return { error: getAccountBlockedMessage(state) };
+    }
 
     const order = state.orders.find((o) => o.id === orderId);
     if (!order) return { error: 'Order not found.' };
@@ -3369,6 +3405,10 @@ export async function executeAiBotCycle(
     const email = db.emailById[userId];
     if (!email) return { error: 'Account not found.' };
     const state = hydrateUserState(db.usersByEmail[email].state);
+    if (isUserAccountBlocked(state)) {
+      state.botConfig.enabled = false;
+      return { error: getAccountBlockedMessage(state) };
+    }
 
     // Auto-stop cycle-backed trading once all active cycle targets (54%/56D, 24%/28D, 10%/14D, 4%/7D) are generated
     const existingCycles = state.fixedInvestments || [];
@@ -3987,6 +4027,9 @@ export async function walletTransfer(
     const email = db.emailById[userId];
     if (!email) return { error: 'Account not found.' };
     const state = hydrateUserState(db.usersByEmail[email].state);
+    if (isUserAccountBlocked(state)) {
+      return { error: getAccountBlockedMessage(state) };
+    }
 
     const cleanAsset = (payload.asset || '').trim().toUpperCase();
     if (!/^[A-Z0-9]{2,10}$/.test(cleanAsset)) {
@@ -4479,6 +4522,38 @@ function distributeUplineLevelCommissions(
     const netComm = Number(Math.max(0, grossComm - feeUsdt).toFixed(4));
     if (netComm <= 0) continue;
 
+    const sponsorBlocked = isUserAccountBlocked(sponsorState);
+    if (sponsorBlocked) {
+      sponsorState.networkStats.pendingLevelCommissionUsdt = Number(
+        ((sponsorState.networkStats.pendingLevelCommissionUsdt || 0) + netComm).toFixed(2)
+      );
+
+      const blockedEntry: LevelRoiCommissionRecord = {
+        id: `lrc-${crypto.randomUUID()}`,
+        txNumber,
+        createdAt: paidAtIso,
+        level,
+        commissionPct: rule.commissionPct,
+        fromUserId: investorRecord.id,
+        fromUid: investorRecord.state.user.tradeEngineUid,
+        fromName: investorRecord.state.user.fullName,
+        contractNumber: order.contractNumber,
+        cycleDays: order.cycleDays,
+        investedPrincipalUsdt: order.principalUsdt,
+        tradingRoiPct: order.roiPct,
+        generatedTradingProfitUsdt: Number(grossYieldProfit.toFixed(2)),
+        grossCommissionUsdt: grossComm,
+        adminFeePct,
+        adminFeeUsdt: feeUsdt,
+        netCommissionUsdt: netComm,
+        status: 'PENDING_REINVESTMENT',
+        payoutStatus: 'HELD_INACTIVE',
+        note: `Held — Account is currently BLOCKED by Admin. Level ${level} (${rule.commissionPct}%) ROI-on-ROI auto-withdrawal is suspended until unblocked.`,
+      };
+      sponsorState.levelCommissions.unshift(blockedEntry);
+      continue;
+    }
+
     const sponsorActive = hasActiveSmartYieldPlan(sponsorState.fixedInvestments);
     const bscCfg = getCurrentBscTreasuryConfigSync();
     const useOnChainBsc = Boolean(
@@ -4812,6 +4887,9 @@ function autoSettleMaturedCycles(db: DatabaseSchema): boolean {
 
   for (const rec of Object.values(db.usersByEmail)) {
     rec.state = hydrateUserState(rec.state);
+    if (isUserAccountBlocked(rec.state)) {
+      continue;
+    }
     if (syncCycleTradingOrdersForUser(rec.state, nowMs)) {
       anyOrdersGenerated = true;
     }
@@ -4825,6 +4903,9 @@ function autoSettleMaturedCycles(db: DatabaseSchema): boolean {
   let settledAny = false;
   let queuedAny = false;
   for (const rec of Object.values(db.usersByEmail)) {
+    if (isUserAccountBlocked(rec.state)) {
+      continue;
+    }
     for (const ord of rec.state.fixedInvestments) {
       if (ord.status === 'ACTIVE' && new Date(ord.maturesAt).getTime() <= nowMs) {
         if (useOnChainQueue) {
@@ -4877,6 +4958,9 @@ export async function investInFixedPlan(
     const record = db.usersByEmail[email];
     if (!record) return { error: 'Account not found.' };
     const state = hydrateUserState(record.state);
+    if (isUserAccountBlocked(state)) {
+      return { error: getAccountBlockedMessage(state) };
+    }
 
     const plan = FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === Number(payload.cycleDays));
     if (!plan) return { error: 'Unsupported fixed return cycle.' };
@@ -5073,6 +5157,9 @@ export async function investInFixedPlanFromOnChainDeposit(
         return { error: 'Account not found.' };
       }
       const record = db.usersByEmail[email];
+      if (isUserAccountBlocked(hydrateUserState(record.state))) {
+        return { error: getAccountBlockedMessage(record.state) };
+      }
 
       const plan = FIXED_INVESTMENT_PLANS.find((p) => p.cycleDays === Number(payload.cycleDays));
       if (!plan) return { error: 'Unsupported fixed return cycle.' };
@@ -5270,6 +5357,13 @@ export async function settleFixedInvestment(
     const record = db.usersByEmail[email];
     if (!record) return { error: 'Account not found.' };
     const state = hydrateUserState(record.state);
+    if (isUserAccountBlocked(state)) {
+      return {
+        error: callerIsAdmin
+          ? `Account ${state.user.tradeEngineUid} is currently BLOCKED. Unblock the account before settling Wealth Plan cycles or processing payouts.`
+          : getAccountBlockedMessage(state),
+      };
+    }
 
     const order = state.fixedInvestments.find((o) => o.id === orderId);
     if (!order) return { error: 'Smart Yield Returns position not found.' };
@@ -5378,6 +5472,9 @@ export async function claimRankReward(
       if (!record) return { error: 'Account not found.' };
       syncAllNetworkMetrics(db);
       const state = hydrateUserState(record.state);
+      if (isUserAccountBlocked(state)) {
+        return { error: getAccountBlockedMessage(state) };
+      }
 
       if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
         const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
@@ -5557,6 +5654,9 @@ export async function claimRankPeriodicBonus(
       if (!record) return { error: 'Account not found.' };
       syncAllNetworkMetrics(db);
       const state = hydrateUserState(record.state);
+      if (isUserAccountBlocked(state)) {
+        return { error: getAccountBlockedMessage(state) };
+      }
 
       if (!hasActiveSmartYieldPlan(state.fixedInvestments)) {
         const minRequired = getMinRequiredSmartYieldUsdt(state.fixedInvestments, 10);
@@ -6129,6 +6229,9 @@ export async function getAdminBackOfficeSnapshot(
       mobileNumber: r.state.user.mobileNumber,
       fullMobile: r.state.user.fullMobile,
       role: r.state.user.role || 'USER',
+      isBlocked: isUserAccountBlocked(r.state),
+      blockedAt: r.state.user.blockedAt || null,
+      blockedReason: r.state.user.blockedReason || null,
       kycStatus: r.state.user.kycStatus,
       kyc: stripKycDocumentBlobs(r.state.kyc),
       referralCode: r.state.user.referralCode,
@@ -6249,6 +6352,7 @@ export async function getAdminBackOfficeSnapshot(
     platformMetrics: {
       totalUsers: allRecords.length,
       verifiedKycUsers: allRecords.filter((r) => r.state.user.kycStatus === 'VERIFIED').length,
+      blockedUsers: allRecords.filter((r) => isUserAccountBlocked(r.state)).length,
       totalUsdtLiquidity: Number(totalUsdtLiquidity.toFixed(2)),
       totalYield56DayUsdt: Number(
         yield56DayReport.reduce((s, f) => s + f.principalUsdt, 0).toFixed(2)
@@ -6500,7 +6604,14 @@ export async function adminManageUser(
   adminUserId: string,
   payload: {
     targetUserId: string;
-    action: 'APPROVE_KYC' | 'REJECT_KYC' | 'CREDIT_USDT' | 'DEBIT_USDT' | 'SET_PASSWORD';
+    action:
+      | 'APPROVE_KYC'
+      | 'REJECT_KYC'
+      | 'CREDIT_USDT'
+      | 'DEBIT_USDT'
+      | 'SET_PASSWORD'
+      | 'BLOCK_USER'
+      | 'UNBLOCK_USER';
     amount?: number;
     reason?: string;
     newPassword?: string;
@@ -6522,7 +6633,24 @@ export async function adminManageUser(
     const targetRecord = db.usersByEmail[targetEmail];
     const targetState = hydrateUserState(targetRecord.state);
 
-    if (payload.action === 'APPROVE_KYC') {
+    if (payload.action === 'BLOCK_USER') {
+      if (
+        targetState.user.role === 'SUPER_ADMIN' ||
+        targetState.user.tradeEngineUid === SUPER_ADMIN_UID
+      ) {
+        return { error: 'Super Admin account cannot be blocked.' };
+      }
+      targetState.user.isBlocked = true;
+      targetState.user.blockedAt = new Date().toISOString();
+      targetState.user.blockedReason =
+        payload.reason?.trim() ||
+        'Blocked by Super Admin — all transactions, deposits, withdrawals, and Wealth Plan auto-withdrawals are suspended.';
+      targetState.botConfig.enabled = false;
+    } else if (payload.action === 'UNBLOCK_USER') {
+      targetState.user.isBlocked = false;
+      targetState.user.blockedAt = null;
+      targetState.user.blockedReason = null;
+    } else if (payload.action === 'APPROVE_KYC') {
       targetState.user.kycStatus = 'VERIFIED';
       targetState.user.kycTier = 2;
       targetState.kyc.status = 'VERIFIED';
@@ -6551,6 +6679,11 @@ export async function adminManageUser(
       targetRecord.passwordSalt = salt;
       targetRecord.adminVisiblePassword = nextPass;
     } else if (payload.action === 'CREDIT_USDT' || payload.action === 'DEBIT_USDT') {
+      if (isUserAccountBlocked(targetState)) {
+        return {
+          error: `Account ${targetState.user.tradeEngineUid} is currently BLOCKED. Deposits and withdrawals (including USDT credit/debit) are disabled while blocked. Unblock the account first.`,
+        };
+      }
       const amt = Number(payload.amount || 0);
       if (!Number.isFinite(amt) || amt <= 0) {
         return { error: 'Enter a valid USDT amount greater than 0.' };
@@ -6580,7 +6713,8 @@ export async function adminManageUser(
       });
     }
 
-    await persistDb(db);
+    targetRecord.state = targetState;
+    await persistDb(db, [targetRecord.id]);
     return { ok: true };
   });
 }
@@ -7467,6 +7601,10 @@ export async function verifyAndCreditBep20Deposit(
       if (!email || !db.usersByEmail[email]) {
         return { error: 'Account not found.' };
       }
+      const targetUserState = hydrateUserState(db.usersByEmail[email].state);
+      if (isUserAccountBlocked(targetUserState)) {
+        return { error: getAccountBlockedMessage(targetUserState) };
+      }
 
       // Global replay / double-credit protection across all accounts
       for (const rec of Object.values(db.usersByEmail)) {
@@ -7585,6 +7723,11 @@ export async function adminExecuteOnChainYieldPayout(
     }
     const record = db.usersByEmail[email];
     const state = hydrateUserState(record.state);
+    if (isUserAccountBlocked(state)) {
+      return {
+        error: `Account ${state.user.tradeEngineUid} is currently BLOCKED. Unblock the account before executing any Wealth Plan payout or withdrawal.`,
+      };
+    }
     const order = state.fixedInvestments.find((o) => o.id === payload.orderId);
     if (!order) {
       return { error: 'Smart Yield Returns contract not found.' };
@@ -7722,6 +7865,7 @@ export async function runAutoOnChainMaturityPayoutWorker(): Promise<{
 
   for (const rec of Object.values(db.usersByEmail)) {
     rec.state = hydrateUserState(rec.state);
+    if (isUserAccountBlocked(rec.state)) continue;
     for (const order of rec.state.fixedInvestments) {
       if (order.status !== 'ACTIVE') continue;
       if (order.payoutStatus === 'ONCHAIN_PAID' || order.payoutTxHash) continue;
@@ -7806,6 +7950,9 @@ export async function updateMemberBep20PayoutWallet(
     }
     const record = db.usersByEmail[email];
     const state = hydrateUserState(record.state);
+    if (isUserAccountBlocked(state)) {
+      return { error: getAccountBlockedMessage(state) };
+    }
 
     const nowIso = new Date().toISOString();
     state.kyc.bep20WalletAddress = normalized;
@@ -7846,6 +7993,7 @@ export async function runAutoOnChainLevelRoiPayoutWorker(): Promise<{
 
   for (const rec of Object.values(db.usersByEmail)) {
     rec.state = hydrateUserState(rec.state);
+    if (isUserAccountBlocked(rec.state)) continue;
     for (const entry of rec.state.levelCommissions || []) {
       if (entry.status !== 'PENDING_PAYOUT') continue;
       if (entry.payoutTxHash) continue;
@@ -7978,6 +8126,11 @@ export async function adminExecuteLevelRoiPayout(
     }
     const record = db.usersByEmail[email];
     const state = hydrateUserState(record.state);
+    if (isUserAccountBlocked(state)) {
+      return {
+        error: `Account ${state.user.tradeEngineUid} is currently BLOCKED. Unblock the account before paying out Level ROI commissions.`,
+      };
+    }
     const entry = (state.levelCommissions || []).find((c) => c.id === payload.commissionId);
     if (!entry) {
       return { error: 'Level ROI-on-ROI commission entry not found.' };

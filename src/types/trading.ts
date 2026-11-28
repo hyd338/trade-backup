@@ -46,6 +46,9 @@ export interface UserProfile {
   referredByUid?: string;
   referredByUserId?: string;
   role?: 'USER' | 'SUPER_ADMIN';
+  isBlocked?: boolean;
+  blockedAt?: string | null;
+  blockedReason?: string | null;
   kycStatus: 'UNVERIFIED' | 'PENDING' | 'VERIFIED';
   kycTier: 0 | 1 | 2;
   createdAt: string;
@@ -721,6 +724,9 @@ export interface AdminUserSummary {
   mobileNumber?: string;
   fullMobile?: string;
   role: 'USER' | 'SUPER_ADMIN';
+  isBlocked?: boolean;
+  blockedAt?: string | null;
+  blockedReason?: string | null;
   kycStatus: UserProfile['kycStatus'];
   kyc?: KycDetails;
   referralCode: string;
@@ -764,6 +770,7 @@ export interface AdminBackOfficeSnapshot {
   platformMetrics: {
     totalUsers: number;
     verifiedKycUsers: number;
+    blockedUsers?: number;
     totalUsdtLiquidity: number;
     totalYield56DayUsdt: number;
     totalYieldAllCyclesUsdt: number;
